@@ -51,8 +51,10 @@ general-start-minimized = 最小化して開始
 general-start-minimized-description = 邪魔にならないバックグラウンドで開始します。
 general-startup-unavailable = 自動起動は Windows と macOS で利用できます。
 general-window = ウィンドウ
-general-hide-decorations = ウィンドウの装飾を隠す
-general-hide-decorations-description = システムのタイトルバーと境界線を削除します。ウィンドウ マネージャーを使用して、Serein を移動、サイズ変更、または閉じます。
+general-hide-decorations = タイトルバーなし
+general-hide-decorations-description = タイル型ウィンドウ マネージャー向け: Serein 独自のものを含め、すべてのタイトルバーと境界線を削除します。Serein の移動、サイズ変更、終了はウィンドウ マネージャーで行います。
+general-custom-title-bar = カスタムタイトルバー
+general-custom-title-bar-description = システムのタイトルバーを Serein 独自の GTK 4 風ヘッダーバーに置き換えます。
 general-hide-title-bar = セレインのタイトルバーを非表示にする
 general-hide-title-bar-description = 代わりに、システムのタイトル バーとウィンドウ ボタンを使用してください。
 general-keep-menu-bar = セレインをメニューバーに置いておく
@@ -65,6 +67,13 @@ general-graphics = グラフィックス
 general-render-with = でレンダリング
 general-gpu-restart = 次回セレイン起動時に有効となります。
 general-gpu-current-prefix = 現在絵を描いているのは
+general-steady-refresh-rate = リフレッシュレートを固定
+general-steady-refresh-rate-description = Serein がアクティブなウィンドウの間は、ディスプレイのリフレッシュレートで描画するため、可変リフレッシュレート (VRR、G-SYNC、FreeSync) のディスプレイでもちらつかずに一定のレートを保てます。消費電力が増えます。
+steady-refresh-prompt-title = G-SYNC ディスプレイを検出しました
+steady-refresh-prompt-body = Serein は変化があったときだけ再描画するため、Serein がアクティブなウィンドウの間、G-SYNC ディスプレイがちらつくことがあります。「リフレッシュレートを固定」をオンにすると、ディスプレイのリフレッシュレートで描画してちらつきを防ぎますが、消費電力が増えます。オンにしますか？
+steady-refresh-prompt-turn-on = オンにする
+steady-refresh-prompt-keep-off = いいえ
+steady-refresh-prompt-settings = あとで設定の { $page } > { $group } から変更できます。
 gpu-automatic = 自動
 gpu-high-performance = 高性能
 gpu-power-saving = 省電力
@@ -83,6 +92,10 @@ your-account = あなたのアカウント
 reconnecting = 再接続中…
 hide-chat = チャットを非表示にする
 show-chat = チャットを表示する
+settings-text-sizes = 文字サイズ
+settings-text-size-chat = チャットメッセージ
+settings-text-size-channels = チャンネル一覧
+settings-text-size-members = メンバー一覧
 search-conversation = この会話を検索
 show-member-list = メンバーリストを表示
 pinned-messages = 固定メッセージ
@@ -303,7 +316,14 @@ attachments-media-menu-unavailable-for-synthetic-attachments = 合成アタッ�
 # Context: open_original
 attachments-open-original-open-original = オリジナルを開く…
 # Context: pending_card
+attachments-mark-spoiler = 添付ファイルをネタバレとしてマーク
+attachments-remove-spoiler = ネタバレ指定を解除
+attachments-spoiler-label = ネタバレ
 attachments-pending-card-remove-attachment = 添付ファイルを削除する
+# Context: pending_viewer
+attachments-pending-viewer-full-size-unavailable = フルサイズのプレビューを表示できません
+attachments-pending-viewer-loading = フルサイズの画像を読み込み中…
+attachments-pending-viewer-close = 閉じる (Esc)
 attachments-loading-card-preparing = 準備中…
 # Context: show_status
 attachments-show-status-cancel-download = ダウンロードをキャンセルする
@@ -399,6 +419,15 @@ message-request-title = メッセージリクエスト
 ## crates/ui/src/channel_menu.rs
 # Context: context
 channel-menu-context-add-to-favorites = お気に入りに追加
+channel-menu-context-remove-from-channel-list = チャンネルリストから削除
+channel-menu-context-add-to-channel-list = チャンネルリストに追加
+channel-browser-title = チャンネルを閲覧
+channel-browser-subtitle = チャンネルリストに表示するチャンネルを選択します。
+channel-browser-show-all-channels = すべてのチャンネルを表示
+channel-browser-search = チャンネルを検索
+channel-browser-follow-category = カテゴリーをフォロー
+channel-browser-saving = 保存中…
+channel-browser-unavailable = 現在、チャンネルリストの設定は利用できません。
 # Context: context
 channel-menu-context-copy-channel-id = チャンネルIDをコピー
 # Context: context
@@ -1638,22 +1667,14 @@ main-restoring-screen-use-a-different-account = 別のアカウントを使用�
 main-restoring-screen-welcome-back = おかえり
 # Context: sign_in_accounts
 main-sign-in-accounts-saved-accounts = 保存されたアカウント
-# Context: sign_in_consent
-main-sign-in-consent-i-own-this-account-and-authorize-this-session = 私はこのアカウントを所有しており、このセッションを承認しています。
-# Context: sign_in_consent
-main-sign-in-consent-passwords-and-2fa-stay-on-discord-s-own-login-page = パスワードと 2FA は Discord 自体のログイン ページに残ります。セッション トークンのみが OS 資格情報ストアに保持されます。
 # Context: sign_in_disclosures
 main-sign-in-disclosures-about-serein = セレインについて
 # Context: sign_in_disclosures
 main-sign-in-disclosures-connect-with-this-token = このトークンで接続します
 # Context: sign_in_disclosures
-main-sign-in-disclosures-for-owners-who-already-hold-a-valid-discord-session-token = サインインした別の Serein インストールなどから、すでに有効な Discord セッション トークンを保持しているオーナーの場合。ここではパスワードと 2FA は決して使用されません。これにより、Discord がホストするログイン ページが完全にバイパスされます。
-# Context: sign_in_disclosures
 main-sign-in-disclosures-forget-saved-login = 保存したログイン情報を忘れる
 # Context: sign_in_disclosures
 main-sign-in-disclosures-session-token = セッショントークン
-# Context: sign_in_disclosures
-main-sign-in-disclosures-sign-in-with-a-session-token = セッショントークンを使用してサインインする
 # Context: sign_in_header
 main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = 保存したアカウントで続行するか、別のアカウントでサインインします。
 # Context: sign_in_header
@@ -1687,6 +1708,8 @@ markdown-confirm-external-link-cancel = キャンセル
 markdown-confirm-external-link-open-external-link = 外部リンクを開きますか?
 # Context: confirm_external_link
 markdown-confirm-external-link-open-in-browser = ブラウザで開く
+# Context: confirm_external_link
+markdown-confirm-external-link-only-the-start-fits = リンクに収まるのはこのメッセージの先頭部分だけで、残りは送信されません。このリンク先は既定のブラウザーで開きます。
 # Context: confirm_external_link
 markdown-confirm-external-link-this-destination-opens-in-your-default-browser = この宛先はデフォルトのブラウザで開きます。
 # Context: show_emoji
@@ -2066,8 +2089,6 @@ profile-edit-show-you-have-unsaved-changes = 未保存の変更があります�
 profiles-activity-card-activity-options = アクティビティのオプション
 # Context: activity_card
 profiles-activity-card-copy-activity = コピーアクティビティ
-# Context: activity_card
-profiles-activity-card-listening-to-spotify = Spotify を聴く
 # Context: activity_row
 profiles-activity-row-show = 見せる
 # Context: activity_verb
@@ -2122,6 +2143,7 @@ profiles-more-menu-unblock = ブロックを解除する
 profiles-more-menu-unmute = ミュートを解除する
 # Context: role_chips
 profiles-role-chips-show-remaining-roles = 残りの役割を表示
+profiles-role-chips-add-role = ロールを追加
 # Context: server_tag
 profiles-server-tag-server = サーバ
 # Context: server_tag
@@ -2255,6 +2277,12 @@ screen-body-include-the-pointer-in-the-shared-video = 共有ビデオにポイ�
 # Context: body
 screen-body-quality = 品質
 # Context: body
+screen-body-source = ソース
+# Context: body
+screen-preview-paused-title = 配信は続行中です！
+# Context: body
+screen-preview-paused-body = リソースを節約するため、このプレビューを一時停止しました。
+# Context: body
 screen-body-quality-selection-does-not-require-nitro = 品質の選択にはニトロは必要ありません。
 # Context: body
 screen-body-refresh = リフレッシュ
@@ -2266,6 +2294,8 @@ screen-body-send-what-your-mac-plays-along-with-the-screen-serein = Mac で再�
 screen-body-share-sound-from-other-apps-even-when-sharing-one-window = 1 つのウィンドウを共有している場合でも、他のアプリのサウンドを共有します。 Serein 自身の音声は省略されています。
 # Context: body
 screen-body-share-system-audio = システムオーディオを共有する
+# Context: body
+screen-body-share-the-shared-apps-sound-or-other-apps-for-a-screen = 共有中のアプリの音声を共有します。画面を共有する場合は他のすべてのアプリの音声を共有します。Serein 自身の音声は含まれません。
 # Context: body
 screen-body-show-cursor = カーソルを表示
 # Context: body
@@ -2396,8 +2426,6 @@ search-pane-close = 閉じる
 search-pane-hide-matching-text-highlight = 一致するテキストのハイライトを非表示にする
 # Context: pane
 search-pane-indexing-is-incomplete-results-may-be-missing = インデックス作成が不完全です。結果が見つからない可能性があります。
-# Context: pane
-search-pane-looking-for-matching-messages = 一致するメッセージを探しています。
 # Context: pane
 search-pane-messages-are-unavailable-while-disconnected-or-without-channel-access = 接続が切断されている場合、またはチャネルにアクセスできない場合、メッセージは利用できません。
 # Context: pane
@@ -3004,6 +3032,7 @@ server-menu-header-reconnect-to-manage-this-server = このサーバーを管理
 server-menu-header-server-menu = サーバーメニュー
 # Context: leave_item
 server-menu-leave-item-leave-server = サーバーから離れる
+server-menu-copy-id-item-copy-server-id = サーバーIDをコピー
 # Context: read_item
 server-menu-read-item-mark-as-read = 既読としてマーク
 # Context: all_read_item
@@ -3083,6 +3112,7 @@ server-roles-list-default-permissions-everyone-applies-to-all-server-members = �
     @everyone · すべてのサーバーメンバーに適用されます
 # Context: list
 server-roles-list-delete-role = 役割の削除
+server-roles-list-copy-role-id = ロールIDをコピー
 # Context: list
 server-roles-list-edit-role = 役割の編集
 # Context: list
@@ -3455,12 +3485,6 @@ settings-activity-reading-programs = 実行中のプログラムを読み込ん�
 settings-activity-no-matching-programs = 一致するプログラムは実行されていません。
 # Context: activity_settings
 settings-activity-add-game = ゲームを追加
-# Context: appearance_menu
-settings-appearance-menu-display = 画面
-# Context: appearance_menu
-settings-appearance-menu-mode = モード
-# Context: appearance_menu
-settings-appearance-menu-theme = テーマ
 # Context: appearance_settings
 settings-appearance-settings-accent = アクセント
 # Context: appearance_settings
@@ -3585,6 +3609,8 @@ slash-commands-composer-choose-a-different-command = 別のコマンドを選択
 slash-commands-composer-command-unavailable-your-arguments-are-kept = コマンドは使用できません。あなたの議論は維持されます。
 # Context: footer
 slash-commands-footer-refresh-application-commands = アプリケーションコマンドを更新する
+# Context: list
+slash-commands-list-loading-application-commands = アプリケーションコマンドを読み込んでいます…
 
 ## crates/ui/src/stickers.rs
 # Context: message
@@ -3857,6 +3883,10 @@ timeline-message-actions-delete-message = メッセージを削除…
 timeline-message-actions-edit-message = メッセージを編集する
 # Context: message_actions
 timeline-message-actions-extensions = 拡張機能
+# Context: menu
+extensions-ui-menu-group-user = ユーザー
+# Context: menu
+extensions-ui-menu-group-conversation = 会話
 # Context: message_actions
 timeline-message-actions-forward = 転送
 # Context: message_actions
@@ -3902,6 +3932,8 @@ timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again =
 timeline-show-with-scroll-loading-messages = メッセージを読み込んでいます…
 # Context: show_with_scroll
 timeline-show-with-scroll-message-deleted = メッセージが削除されました
+# Context: show_with_scroll
+timeline-show-with-scroll-message-blocked = ブロックしたユーザーのメッセージ
 # Context: show_with_scroll
 timeline-show-with-scroll-message-history-is-unavailable-with-current-permission-information = 現在の権限情報ではメッセージ履歴を利用できません。
 # Context: show_with_scroll
@@ -4074,6 +4106,10 @@ verification-show-one-quick-check = 簡単なチェックを 1 つ
 verification-show-verification-required = 要検証
 # Context: show
 verification-show-verify = 確認する
+# Context: show
+verification-show-safer-in-the-official-discord-app = この確認は公式のDiscordアプリで行う方が安全です。Sereinで確認を完了すると、Discordが新しいアカウントに電話番号の認証を求めることがあります。
+# Context: show
+verification-show-open-discord = Discordを開く
 
 ## crates/ui/src/video.rs
 # Context: show_player
@@ -4130,8 +4166,6 @@ voice-device-combo-device-unavailable = デバイスが使用不可
 voice-device-default = システムのデフォルト
 # Context: frame
 voice-frame-open-voice = オープンな声
-# Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% が元のレベルです。レベルを高くすると歪む可能性があります。
 # Context: labels
 voice-labels-choose-camera = カメラを選択してください
 # Context: live_badge
@@ -4233,12 +4267,6 @@ voice-voice-participant-muted-by-server = サーバーによってミュート�
 # Context: voice_participant
 voice-voice-participant-muted-for-you-on-this-device = このデバイスではミュートされています
 # Context: voice_popup_content
-voice-voice-popup-content-choose-an-algorithm-in-all-voice-settings = すべての音声設定でアルゴリズムを選択します。
-# Context: voice_popup_content
-voice-voice-popup-content-deafen-turns-off-incoming-audio-and-mutes-your-microphone-with = Deafen は受信音声をオフにし、マイクをミュートします。
-# Context: voice_popup_content
-voice-voice-popup-content-hold-your-configured-shortcut-when-you-want-to-speak = 話したいときは、設定したショートカットを長押しします。
-# Context: voice_popup_content
 voice-voice-popup-content-install-a-voice-enabled-build-to-use-these-controls = これらのコントロールを使用するには、音声対応ビルドをインストールします。
 # Context: voice_popup_content
 voice-voice-popup-content-microphone = マイクロフォン
@@ -4286,6 +4314,10 @@ voice-voice-processing-controls-only-transmit-sound-above-this-level-lower-value
 voice-voice-processing-controls-open-microphone-mute-and-push-to-talk-still-apply = マイクを開きます。ミュートとプッシュトゥトークは引き続き適用されます。
 # Context: voice_processing_controls
 voice-voice-processing-controls-push-to-talk = プッシュして話す
+# Context: voice_processing_controls
+voice-voice-processing-controls-confirm-before-switching-calls = 通話を切り替える前に確認する
+# Context: voice_processing_controls
+voice-voice-processing-controls-ask-before-leaving-your-current-call-to-join-another = 現在の通話を退出して別の通話に参加する前に確認します。
 # Context: voice_processing_controls
 voice-voice-processing-controls-reduce-speaker-audio-picked-up-by-your-microphone = マイクが拾うスピーカーの音声を減らします。
 # Context: voice_processing_controls
@@ -4491,6 +4523,8 @@ voice-recipient-ringing = 呼び出し中…
 voice-recipient-not-in-call = 通話に未参加
 reconnect-now = 今すぐ再接続
 
+message-preview-limit = このメッセージはネイティブテキストレイアウトの上限を超えています。
+
 voice-call-moved-to-another-client = このデバイスの通話セッションが置き換えられました
 
 server-settings-page-safety = 安全設定
@@ -4585,6 +4619,11 @@ profiles-board-empty = No games on this board yet.
 profiles-board-show-more = Show more
 profiles-board-show-less = Show less
 profiles-activity-empty = 共有されているアクティビティはありません。
+profiles-in-voice-server = { $server } 内
+profiles-in-voice-join = 参加
+profiles-in-voice-joined = このボイスチャンネルに参加しています。
+profiles-in-voice-failed = 失敗した通話を閉じてから、もう一度参加してください。
+profiles-in-voice-unavailable = 現在このボイスチャンネルには参加できません。
 profiles-mutuals-empty = Nothing to show here.
 
 reading-double-click-reaction = Double-click reaction
@@ -4851,6 +4890,7 @@ profiles-status-clear = ステータスを消去
 send-throttled-title = ちょっと待って、刺激が強すぎ
 send-throttled-body = メッセージの送信が速すぎます！
 send-throttled-dismiss = チルゾーンへ
+slowmode-enabled = スローモードが有効です
 profiles-private-profile = 非公開プロフィール
 profiles-private-notice = { $name } さんのプロフィールは非公開のため、一部の情報が表示されません。フレンドに追加すると詳しく見られます。
 settings-cosmetics-name-styles = 名前のスタイル
@@ -4869,3 +4909,42 @@ new-message-hint = フレンドを追加して、DMまたはグループを開�
 new-message-no-people-found = 一致する相手はいません。
 new-message-create = メッセージを作成
 new-message-cancel = キャンセル
+# Context: moderation
+moderation-menu-timeout = { $name }をタイムアウト
+# Context: moderation
+moderation-menu-kick = { $name }をキック
+# Context: moderation
+moderation-menu-ban = { $name }をBAN
+# Context: moderation
+moderation-timeout-detail = タイムアウトが終わるまで、メッセージの送信、リアクション、ボイスチャンネルへの参加ができなくなります。
+# Context: moderation
+moderation-kick-detail = 新しい招待があれば再び参加できます。
+# Context: moderation
+moderation-ban-detail = BANが解除されるまで再び参加できません。
+# Context: moderation
+moderation-duration-60-seconds = 60秒
+# Context: moderation
+moderation-remove-timeout = タイムアウトを解除
+# Context: moderation
+moderation-delete-history = メッセージ履歴を削除
+# Context: moderation
+moderation-delete-none = 削除しない
+# Context: moderation
+moderation-delete-hour = 過去1時間
+# Context: moderation
+moderation-delete-day = 過去24時間
+# Context: moderation
+moderation-delete-week = 過去7日間
+# Context: moderation
+moderation-confirm-timeout = タイムアウト
+# Context: moderation
+moderation-confirm-ban = BAN
+
+## crates/ui/src/interface_ui.rs
+# Context: interface_tree
+interface-ui-empty = このプラグインにはまだ表示するものがありません。
+
+group-add-title = DMに友達を追加
+group-add-subtitle = このグループに追加する友達を選んでください。
+group-add-full = このグループは上限の10人に達しています。
+group-add-confirm = 友達を追加

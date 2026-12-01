@@ -77,7 +77,7 @@ fn decode_atlas() -> Result<egui::ColorImage, image::ImageError> {
 		egui::Color32::TRANSPARENT,
 	);
 	decoder.read_image(image.as_raw_mut())?;
-	for pixel in &mut image.pixels {
+	for pixel in image.pixels_mut() {
 		let [r, g, b, a] = pixel.to_array();
 		*pixel = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
 	}
@@ -120,6 +120,52 @@ pub(crate) fn inline_format(ui: &egui::Ui, width: f32, height: f32) -> egui::Tex
 	}
 }
 
+/// Byte ranges of the emoji in a display name that Twemoji can draw, with their atlas cells.
+/// Empty (and allocation-free) for names without non-ASCII characters.
+pub(crate) fn name_spans(text: &str) -> Vec<(std::ops::Range<usize>, usize)> {
+	use unicode_segmentation::UnicodeSegmentation as _;
+	if text.is_ascii() {
+		return Vec::new();
+	}
+	text.grapheme_indices(true)
+		.filter_map(|(start, grapheme)| Some((start..start + grapheme.len(), lookup(grapheme)?)))
+		.collect()
+}
+
+/// A name's blank slot glyph, as laid out by [`inline_format`]: its line height is shorter than
+/// its font's height while ordinary spaces' is not.
+fn is_slot(glyph: &egui::epaint::text::Glyph) -> bool {
+	glyph.chr == ' ' && glyph.line_height < glyph.font_height
+}
+
+/// Paints the Twemoji art over the slots that `spans` left in `galley` (placed at `pos`). A slot
+/// elided by truncation is simply absent from the galley, so no emoji is drawn past the cut.
+pub(crate) fn paint_name_slots(
+	ui: &egui::Ui,
+	atlas: egui::load::SizedTexture,
+	galley: &egui::Galley,
+	pos: egui::Pos2,
+	text: &str,
+	spans: &[(std::ops::Range<usize>, usize)],
+	size: f32,
+) {
+	let mut spans = spans.iter();
+	for placed in &galley.rows {
+		for glyph in placed.glyphs.iter().filter(|glyph| is_slot(glyph)) {
+			let Some((range, cell)) = spans.next() else {
+				return;
+			};
+			let center = pos
+				+ placed.pos.to_vec2()
+				+ egui::vec2(glyph.pos.x + glyph.advance_width * 0.5, placed.size.y * 0.5);
+			image_cell(atlas, &text[range.clone()], *cell, size).paint_at(
+				ui,
+				egui::Rect::from_center_size(center, egui::Vec2::splat(size)),
+			);
+		}
+	}
+}
+
 pub(crate) fn lookup(text: &str) -> Option<usize> {
 	// Explicit text presentation must stay text. Do not partially match unknown sequences.
 	if text.is_ascii() || text.contains('\u{fe0e}') || text.len() > 128 {
@@ -139,6 +185,28 @@ pub(crate) fn lookup(text: &str) -> Option<usize> {
 		.binary_search_by_key(&key, |(name, _)| *name)
 		.ok()
 		.map(|index| entries()[index].1)
+}
+
+/// Mark text-default symbols that Twemoji draws as emoji (✌, ❤) with U+FE0F, so font fallback
+/// colours them in plain-text names as messages do. Emoji-default and explicit text forms stay.
+pub(crate) fn presentation(text: &str) -> std::borrow::Cow<'_, str> {
+	use unicode_segmentation::UnicodeSegmentation as _;
+	let bare = |grapheme: &str| {
+		grapheme.chars().nth(1).is_none()
+			&& !egui::epaint::text::has_emoji_presentation(grapheme)
+			&& lookup(grapheme).is_some()
+	};
+	if text.is_ascii() || !text.graphemes(true).any(bare) {
+		return std::borrow::Cow::Borrowed(text);
+	}
+	let mut marked = String::with_capacity(text.len() + 3);
+	for grapheme in text.graphemes(true) {
+		marked.push_str(grapheme);
+		if bare(grapheme) {
+			marked.push('\u{fe0f}');
+		}
+	}
+	std::borrow::Cow::Owned(marked)
 }
 
 pub(crate) fn image(ctx: &Context, text: &str, size: f32) -> Option<Image<'static>> {
@@ -213,6 +281,15 @@ pub(crate) fn custom_prefix(text: &str) -> Option<(model::Id, usize)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Plain-text names colour ✌ like Discord does, without touching emoji or text forms.
+	#[test]
+	fn names_mark_text_default_twemoji_for_colour() {
+		assert_eq!(presentation("✌ oznámení"), "✌\u{fe0f} oznámení");
+		for unchanged in ["🛒-bazar", "✌\u{fe0f}", "✌\u{fe0e}", "✌🏻", "plain", "→ x"] {
+			assert_eq!(presentation(unchanged), unchanged);
+		}
+	}
 	#[test]
 	fn animated_custom_markup_is_recognized() {
 		assert!(custom_animated("<a:wave_animated:1169784511555452928>"));
@@ -266,6 +343,20 @@ mod tests {
 			assert!(custom_prefix(token).is_none(), "{token}");
 		}
 	}
+	#[test]
+	fn names_split_into_known_emoji_spans() {
+		let name = "🇮🇹 Mario ⭐";
+		let spans = name_spans(name);
+		let found: Vec<_> = spans
+			.iter()
+			.map(|(range, _)| &name[range.clone()])
+			.collect();
+		assert_eq!(found, ["🇮🇹", "⭐"]);
+		assert!(name_spans("Mario").is_empty());
+		// Sequences Twemoji lacks stay text, as in chat (a lone 🇮 has its own Twemoji art).
+		assert!(name_spans("Mario 👩\u{200d}🦀").is_empty());
+	}
+
 	#[test]
 	fn atlas_is_bounded_and_matches_complete_sequences() {
 		let image = image::load_from_memory(ATLAS).unwrap();

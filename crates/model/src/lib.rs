@@ -19,7 +19,7 @@ pub mod forum;
 pub mod gifs;
 mod graphics;
 pub mod threads;
-pub use graphics::GpuPreference;
+pub use graphics::{GpuPreference, GraphicsApi};
 mod time_format;
 pub use time_format::TimeFormat;
 pub mod guild_folders;
@@ -32,7 +32,7 @@ pub mod server_integrations;
 pub mod server_invites;
 pub mod server_roles;
 pub mod server_settings;
-pub use reading_preferences::ReadingPreferences;
+pub use reading_preferences::{ReadingPreferences, TextSizes};
 mod cache_preferences;
 pub use cache_preferences::*;
 pub mod badges;
@@ -111,6 +111,9 @@ pub struct User {
 	pub webhook: bool,
 	pub id: Id,
 	pub name: String,
+	/// Account username from the service, kept only in session memory.
+	#[serde(skip)]
+	pub username: Option<Box<str>>,
 	pub avatar: Option<String>,
 	pub discriminator: u16,
 	/// Service-supplied server identity displayed beside this user's name.
@@ -132,6 +135,7 @@ impl User {
 	}
 	pub fn heap_bytes(&self) -> usize {
 		self.name.capacity()
+			+ self.username.as_deref().map_or(0, str::len)
 			+ self.avatar.as_ref().map_or(0, String::capacity)
 			+ self.primary_guild.as_ref().map_or(0, |guild| {
 				std::mem::size_of::<ClanTag>()
@@ -267,6 +271,7 @@ impl SavedAccount {
 			name: self.label().to_owned(),
 			avatar: self.avatar.clone(),
 			discriminator: self.discriminator,
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 		}
@@ -298,10 +303,21 @@ pub struct InvitePreview {
 	pub guild: Option<Id>,
 	pub channel: Option<Id>,
 	pub embed: Embed,
+	/// The server's own description, at most [`MAX_INVITE_ABOUT`] bytes.
+	pub about: Option<String>,
+	/// The server's validated icon hash, so cards can paint it like a server icon.
+	pub guild_icon: Option<String>,
+	/// Name of the invited voice or stage channel; such invites render as a voice card.
+	pub voice_channel: Option<String>,
 }
+pub const MAX_INVITE_ABOUT: usize = 1024;
 impl InvitePreview {
 	pub fn bytes(&self) -> usize {
-		size_of::<Self>() - size_of::<Embed>() + self.embed.bytes()
+		size_of::<Self>() - size_of::<Embed>()
+			+ self.embed.bytes()
+			+ self.about.as_ref().map_or(0, String::capacity)
+			+ self.guild_icon.as_ref().map_or(0, String::capacity)
+			+ self.voice_channel.as_ref().map_or(0, String::capacity)
 	}
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -313,12 +329,15 @@ pub struct Guild {
 	pub id: Id,
 	pub name: String,
 	pub icon: Option<String>,
+	/// Banner hash; absent for servers without one.
+	pub banner: Option<String>,
 }
 impl Guild {
 	pub fn bytes(&self) -> usize {
 		std::mem::size_of::<Self>()
 			+ self.name.capacity()
 			+ self.icon.as_ref().map_or(0, String::capacity)
+			+ self.banner.as_ref().map_or(0, String::capacity)
 			+ self.emojis.as_ref().map_or(0, custom_emoji_bytes)
 			+ self.stickers.as_ref().map_or(0, sticker_bytes)
 	}
@@ -328,6 +347,13 @@ impl Guild {
 			.filter(|hash| valid_avatar_hash(hash))
 			.map(|hash| format!("guild-{}-{hash}", self.id))
 	}
+	/// Shares the `banner-` media key: guild and user banners use one documented CDN path.
+	pub fn banner_key(&self) -> Option<String> {
+		self.banner
+			.as_deref()
+			.filter(|hash| valid_avatar_hash(hash))
+			.map(|hash| format!("banner-{}-{hash}", self.id))
+	}
 }
 #[derive(Clone)]
 pub struct GuildPatch {
@@ -335,6 +361,7 @@ pub struct GuildPatch {
 	pub id: Id,
 	pub name: Patch<String>,
 	pub icon: Patch<String>,
+	pub banner: Patch<String>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -352,6 +379,10 @@ pub struct Channel {
 	pub member_list_id: Option<String>,
 	/// Thread reply count reported by the service; None for non-threads or unknown.
 	pub message_count: Option<u32>,
+	/// Voice or stage channel user limit; None when unlimited or unknown.
+	pub user_limit: Option<u16>,
+	/// Seconds a member waits between messages here; zero when slowmode is off.
+	pub slowmode: u16,
 	/// Forum tags offered by a forum or media channel, or applied to one of its posts.
 	pub tags: Option<Box<forum::Tags>>,
 }
@@ -379,6 +410,10 @@ pub struct ChannelPatch {
 	pub position: Patch<i32>,
 	pub kind: Patch<u8>,
 	pub message_count: Patch<u32>,
+	/// Null clears a limit; zero arrives as Null.
+	pub user_limit: Patch<u16>,
+	/// Null arrives as a zero value.
+	pub slowmode: Patch<u16>,
 	/// Channel updates carry whole objects, so present tags replace the known ones.
 	pub tags: Patch<Box<forum::Tags>>,
 }
@@ -393,6 +428,19 @@ pub struct Interaction {
 impl Interaction {
 	pub fn heap_bytes(&self) -> usize {
 		size_of::<Self>() + self.user.heap_bytes() + self.command.capacity()
+	}
+}
+/// The original message a forward copied, from its type-1 `message_reference`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ForwardOrigin {
+	/// Absent for a forward from a direct message.
+	pub guild: Option<Id>,
+	pub channel: Id,
+	pub message: Id,
+}
+impl ForwardOrigin {
+	pub fn valid(&self) -> bool {
+		self.guild.is_none_or(|id| id.0 != 0) && self.channel.0 != 0 && self.message.0 != 0
 	}
 }
 /// Message flag: this message started a thread, whose thread channel shares its ID.
@@ -434,6 +482,8 @@ pub struct Message {
 	pub reply_deleted: bool,
 	/// Body is the immutable snapshot attached to a forwarded message.
 	pub forwarded: bool,
+	/// Where a forwarded snapshot was first sent; absent for older cached rows.
+	pub forward_origin: Option<ForwardOrigin>,
 	/// The application command invocation this message answers.
 	pub interaction: Option<Box<Interaction>>,
 	pub unsupported: bool,
@@ -725,6 +775,8 @@ pub struct RichActivity {
 	pub name: String,
 	pub details: Option<String>,
 	pub state: Option<String>,
+	/// `assets.large_text`: the artwork caption. Music players put the album here.
+	pub large_text: Option<String>,
 	pub image: Option<ActivityImage>,
 	pub small_image: Option<ActivityImage>,
 	/// Unix milliseconds, as supplied by the activity producer.
@@ -739,6 +791,7 @@ impl RichActivity {
 			&& valid_presence_text(&self.name)
 			&& self.details.as_deref().is_none_or(valid_presence_text)
 			&& self.state.as_deref().is_none_or(valid_presence_text)
+			&& self.large_text.as_deref().is_none_or(valid_presence_text)
 			&& self.image.as_ref().is_none_or(ActivityImage::valid)
 			&& self.small_image.as_ref().is_none_or(ActivityImage::valid)
 			&& self
@@ -752,6 +805,7 @@ impl RichActivity {
 		self.name.capacity()
 			+ self.details.as_ref().map_or(0, String::capacity)
 			+ self.state.as_ref().map_or(0, String::capacity)
+			+ self.large_text.as_ref().map_or(0, String::capacity)
 			+ self.image.as_ref().map_or(0, ActivityImage::heap_bytes)
 			+ self
 				.small_image
@@ -968,6 +1022,7 @@ mod presence_tests {
 			name: "Synthetic".into(),
 			details: Some("Level 2".into()),
 			state: Some("In a party".into()),
+			large_text: None,
 			image: None,
 			small_image: None,
 			ends_at: None,
@@ -1106,6 +1161,7 @@ mod roster_identity_tests {
 			webhook: false,
 			kind: AccountKind::Human,
 			discriminator: 0,
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 		}

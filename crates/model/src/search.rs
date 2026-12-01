@@ -4,6 +4,9 @@ pub const SEARCH_PAGE_SIZE: usize = 25;
 /// Maximum offset accepted by the unofficial normal-client search route.
 pub const MAX_SEARCH_OFFSET: u32 = 9_975;
 pub const MAX_SEARCH_BYTES: usize = 256 * 1024;
+/// Excerpt shown in place of a result whose text exceeds the search preview limit; it is not
+/// the message text, so text actions on such a result need the message itself.
+pub const PREVIEW_LIMIT_NOTICE: &str = "Message exceeds preview limit - open message to read";
 pub fn valid_search_query(query: &str) -> bool {
 	!query.trim().is_empty()
 		&& query.len() <= 1024
@@ -100,6 +103,9 @@ pub struct SearchHit {
 	/// Media shown under the excerpt, bounded like message attachments.
 	pub attachments: Vec<crate::Attachment>,
 	pub embeds: Vec<crate::Embed>,
+	/// The excerpt and media are a forwarded snapshot.
+	pub forwarded: bool,
+	pub forward_origin: Option<crate::ForwardOrigin>,
 }
 pub struct SearchPage {
 	pub hits: Vec<SearchHit>,
@@ -109,6 +115,18 @@ pub struct SearchPage {
 	pub pin_cursor: Option<i128>,
 }
 impl SearchPage {
+	/// Drop media from the last hits until the page fits its byte budget, so a page of
+	/// attachment-heavy messages keeps every excerpt instead of failing as a whole.
+	pub fn fit_media(&mut self) {
+		for index in (0..self.hits.len()).rev() {
+			if self.bytes() <= MAX_SEARCH_BYTES {
+				return;
+			}
+			let hit = &mut self.hits[index];
+			hit.attachments = Vec::new();
+			hit.embeds = Vec::new();
+		}
+	}
 	pub fn bytes(&self) -> usize {
 		self.hits.capacity() * size_of::<SearchHit>()
 			+ self

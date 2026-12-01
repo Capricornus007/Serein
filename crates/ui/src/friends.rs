@@ -323,6 +323,7 @@ impl MessagingUi {
 									&response,
 									state,
 									user,
+									user_menu::Place::Nowhere,
 									&mut self.profile,
 									&mut self.user_action,
 								);
@@ -403,6 +404,8 @@ impl MessagingUi {
 			commands.push(command);
 		}
 	}
+	/// Draws the Friends page: its tabs with the incoming request count on Pending, the selected
+	/// list and its actions.
 	pub(super) fn friends_page(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -442,7 +445,13 @@ impl MessagingUi {
 									.filter(|(_, _, incoming)| *incoming)
 									.count()
 							})
-							.filter(|count| *count > 0);
+							.filter(|count| {
+								*count > 0
+									&& !crate::interface_tweaks::on(
+										ui.ctx(),
+										extensions::InterfaceTweak::HiddenRequestCounts,
+									)
+							});
 						if header_tab(ui, &title, count, self.friends.tab == tab, tab == Tab::Add)
 							.clicked() && self.friends.tab != tab
 						{
@@ -644,6 +653,7 @@ impl MessagingUi {
 									&response,
 									state,
 									user,
+									user_menu::Place::Nowhere,
 									&mut self.profile,
 									&mut self.user_action,
 								);
@@ -776,6 +786,7 @@ impl MessagingUi {
 										ui,
 										state,
 										user,
+										user_menu::Place::Nowhere,
 										&mut self.profile,
 										&mut self.user_action,
 										None,
@@ -909,7 +920,19 @@ fn header_tab(
 	accent: bool,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	let font = egui::FontId::new(14.0, design::medium_family(ui.ctx()));
+	let font = egui::FontId::new(
+		14.0,
+		if accent && !selected {
+			design::ink_family(
+				ui,
+				design::Weight::Medium,
+				colors.accent_text,
+				colors.accent,
+			)
+		} else {
+			design::medium_family(ui.ctx())
+		},
+	);
 	let galley = ui
 		.painter()
 		.layout_no_wrap(title.to_owned(), font, Color32::WHITE);
@@ -1167,6 +1190,7 @@ mod tests {
 							name: "Synthetic game".into(),
 							details: None,
 							state: None,
+							large_text: None,
 							image: None,
 							small_image: None,
 							ends_at: None,

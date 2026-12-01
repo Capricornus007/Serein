@@ -582,6 +582,7 @@ mod tests {
 	fn state() -> State {
 		let mut state = State {
 			user: Some(model::User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(1),
@@ -592,6 +593,7 @@ mod tests {
 				discriminator: 0,
 			}),
 			guilds: vec![model::Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				id: Id(2),
@@ -600,6 +602,8 @@ mod tests {
 				emojis: None,
 			}],
 			channels: vec![model::Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(3),
 				guild: Some(Id(2)),
 				name: "general".into(),
@@ -778,6 +782,7 @@ mod tests {
 	fn server_invites_options_friends_acknowledgement_and_cancellation() {
 		let mut state = state();
 		let friend = model::User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: Id(8),

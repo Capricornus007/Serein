@@ -1,5 +1,58 @@
 # Local storage policy and audit
 
+## Discord device state (November 13, 2026)
+
+REST now keeps the cookies Discord sets, as a browser profile does, so each launch is the same
+device instead of a new one with no history. A new account was asked to verify a phone number
+after solving a captcha in Serein; the cause is unverified. Yapfast and SakuraCord keep the same state.
+
+- Scope: only `https://discord.com` responses are stored and only `https://discord.com` requests
+  receive cookies. A `Domain` other than `discord.com` is refused. Other clients (uploads, CDN,
+  external services, the webviews) keep none; `cargo xtask check` rejects any other cookie store.
+- Bounds: at most 16 cookies of 4 KiB (name plus value) each, lifetimes capped at 400 days. A full
+  store evicts its oldest session cookie, otherwise its oldest cookie.
+- Persistence: session cookies stay in memory. Persistent cookies and the installation ID that
+  Discord issues (`GET /apex/experiments?surface=2`, unauthenticated, once per process) are saved
+  in `discord-device.json` in the data directory: mode 0600 on Unix, at most 128 KiB, written
+  through a newly created temporary file, synced and renamed. Larger or unreadable files are ignored.
+- Lifetime: the file is device state, not a credential, and survives logout like a browser's
+  device cookies. Deleting it makes the next launch a new device. The account token is never written to it.
+
+## Logical RTL message layout (November 9, 2026)
+
+Arabic, Hebrew and mixed-direction message layout admits at most 8 KiB of visible
+UTF-8 source, 512 styled/inline-object spans and 128 physical or wrapped rows per
+run. Inputs exceeding those limits show a localized preview-limit notice. CRLF,
+Unicode line/paragraph separators and blank rows count toward the row limit; no
+source is silently truncated. Hidden spoiler source does not enter shaping,
+search highlights, hit targets, accessibility text or the logical copy buffer.
+
+The session-only layout cache retains at most 32 entries / 8 MiB, with a 4 MiB
+per-entry ceiling. Accounting uses owned span/string/vector capacities, native
+glyph/mesh capacities and row metadata. Layout scratch, the current frame's
+references, shared fonts/atlas/driver allocations and allocator overhead are
+additional; these ceilings are not a process-RSS guarantee. Cache keys include
+visible spans, width, scale and font revisions. Conversation/account/generation
+changes release cached source and selection; passes without RTL content release
+cached layouts while keeping only the two bounded logical endpoints.
+
+Mapped selection keeps two logical UTF-8 endpoints across virtualization. Copy
+passes admit at most 4,096 shared layout/galley references / 4 MiB, counting actual
+source, row, glyph, mesh and reference-vector capacities. References are released
+at the end of that pass; no extra text is retained between passes. A separate
+4 MiB allocated copy buffer is assembled only after both current endpoint IDs,
+hashes and visible orders resolve. Missing/deleted/changed endpoints and overflow
+suppress copying rather than returning partial text; copy requests never survive
+a pass. Source changes invalidate endpoints. An open context menu revalidates
+current visible sources before an explicit mapped Copy; clipped, edited or
+oversized selections cannot reuse a previous copied value. The existing native
+context-menu copy cache is separately capped at 4 MiB of allocated string
+capacity, clears on a new selection-menu request and on scope changes, and is
+never a fallback for mapped text. Copying explicitly
+hands text to the OS clipboard, whose retention is outside account cache cleanup.
+No disk record, schema, network request, log or telemetry is added. Existing
+message, draft, edit and persisted content remain in their original logical order.
+
 ## Typing indicators (October 23, 2026)
 
 Typing stays in session RAM: eight selected-channel typists, sixteen direct-conversation
@@ -214,13 +267,16 @@ retention means released capacity does not guarantee an equal process-RSS drop.
 Independently granted app snapshots contain only already-loaded, accessible data.
 The serialized snapshot remains capped at 64 KiB. Directories hold at most 100
 channels and 100 joined guilds; the selected channel has at most 32 loaded
-recipients. Timeline, members/presence and voice limits remain 50 ordinary loaded
-messages, 100 entries each and 64 participant IDs respectively. A simultaneous
+messages, 100 entries each and 64 participant IDs respectively. The voice roster adds
+up to 128 tracked participants with names and flags across voice channels the account
+can view, on its own 16-KiB byte budget within the snapshot. A simultaneous
 `message_details` grant lowers the timeline row limit to 20, retaining its 20-KiB
 byte budget and the shared 10-million Wasm fuel limit; valid wire size alone does not
 guarantee execution fits the fuel budget. Collector budgets
-include item overhead and escaped text: 10 KiB channels, 20 KiB timeline, 6 KiB
-each members/presence/channel-detail recipients, and 8 KiB guilds. Names are
+include item overhead and escaped text: 10 KiB channels (plus 48 KiB and up to 250
+channels for the focus server, trimmed from the end to keep the snapshot within
+64 KiB), 20 KiB timeline, 6 KiB each members/presence/channel-detail recipients, and
+8 KiB guilds. Names are
 sanitized to 128 UTF-8 bytes; timeline rows above 4 KiB of content are omitted.
 Message details add up to 20 fresh readable timeline records in an 8-KiB group,
 with at most 32 mention IDs, 10 attachment labels and 16 reaction summaries per
@@ -471,6 +527,17 @@ sub-budget the admitted metadata leaves free, so a full sidebar badge scan of a 
 account does not evict its own decisions.
 Incoming read-state snapshot vectors use at most 131,072 entries / 16 MiB; retained
 read maps are bounded by account channels, with the existing separate activity/alert budgets.
+The activity ledger retains at most 4,096 rows / 128 KiB, including whether a row is already
+covered by a service badge count and whether a service contribution was provable at message
+creation. Committed relationship/mute snapshots and admitted role/notification state are consulted
+then; optimistic toggles and later changes cannot rewrite this evidence. Covered rows stay available for local HTTP read reconciliation
+without double-counting later activity. Local reads prune acknowledged alerts and known mentions;
+unknown service counts remain conservative until refreshed. The existing monotonic activity high
+water prevents stale latest-message metadata from prematurely clearing that baseline.
+Committed ignore/unignore status has a profile-independent index bounded to 4,000 IDs / 512 KiB
+estimated allocation (including per-entry overhead). Replacements and logout clear it. Capacity
+eviction invalidates the complete-restriction fallback, so evicted profile-less users become
+unknown instead of implicitly unignored. Display profiles keep their existing separate bounds.
 Notification preferences
 use bounded account collections / 32 MiB. These are on-demand ceilings, not reservations
 or an RSS guarantee. This section supersedes the older account snapshot limits below.
@@ -543,6 +610,14 @@ message storage; source channels/messages are never fetched. Existing rows retai
 their content and default to ordinary messages until refreshed. Schema-15 binaries
 cannot reopen this upgraded cache.
 
+Forward sources (schema 29, no version change): a nullable `forward_origin` JSON column, at
+most 128 bytes, keeps the source server, channel and message IDs from a forward's type-1
+`message_reference` so cached forwards keep their "server · time" source line. Only forwarded
+rows keep one; a malformed or zero-ID value, or one on another row, loads as absent. Rows cached
+before the column, or by older binaries that still open this schema, show no source line until
+refreshed. The source is never fetched: the line names only joined servers and loaded
+conversations, and opens the message through the existing chat-link navigation.
+
 Channel preferences (September 21, schema 15): favorites, pins and collapsed categories are
 device-local, account-isolated SQLite preferences. Pins cover home DMs. Favorites cover guild
 channels. All three lists together contain at most 256 IDs,
@@ -566,10 +641,12 @@ failed restore. Queue, payload and database bounds are unchanged.
 
 Community extensions (September 12): packages and grants are stored under the
 application data directory's `extensions` subtree. Plugin data/grants are
-account-isolated; declarative themes are device preferences. Up to eight installed
-themes remain available in Colour preset; switching only changes the bounded
-64-byte active theme identifier and retains the packages. Installation,
-validation, invocation storage and removal run on a bounded background worker.
+account-isolated; declarative themes are device preferences. Each installation scope budgets
+128 MiB for serialized package records. An existing over-budget scope can still receive
+non-growing replacements. Directory enumeration is bounded to 1,024 entries per scope.
+Installed themes remain available in Colour preset; switching changes only the bounded
+64-byte active theme identifier and retains the packages. Installation, validation,
+invocation storage and removal run on a bounded background worker.
 Disabling removes Serein's package and extension data, and failed cleanup is
 reported and retried. Logout removes the account's plugin data. Imported
 original files and source repositories are never deleted. No credentials belong
@@ -667,12 +744,17 @@ session-local. Normal window geometry is device-local in the bounded app_prefere
 two logical size integers (1..=16,384), an optional physical position pair
 (-131,072..=131,072) and a maximized boolean. While maximized, the normal size and position are
 kept so un-maximizing after a restart returns to them. It survives account logout and introduces
-no new file or table.
+no new file or table. A window size a plugin asks for (a start screen's `window` while that
+screen shows, otherwise the shown `interface_ui` layout's `size`) is never saved: placement
+sampling pauses while it applies, and the user's own size, position and maximized state, kept in
+memory from when the first plugin size took over, return once no plugin asks.
 Notification opt-in, hidden-channel visibility, primary RGB color, audio devices (up to 1,024 bytes each),
 input profile/custom processing, push-to-talk, gain, keyboard and mouse-button bindings (including up to 32
-extra custom bindings) and the global-keybind
-switch (enabled by default) are saved in the device-wide `app_preferences`
-SQLite singleton (16 KiB maximum), using the existing background worker. The Linux
+extra custom bindings), the global-keybind switch (enabled by default) and the confirm-before-switching-calls
+switch (enabled by default, including older saved preferences) are saved in the device-wide `app_preferences`
+SQLite singleton (16 KiB maximum), using the existing background worker. The GPU preference
+and graphics API are fixed enum values in this same device-local record. Unknown API
+keys from newer builds fall back to Automatic without rejecting the other settings. The Linux
 hide-window-decorations boolean is stored in this same record and defaults to false. The home
 list's collapsed message requests section is another boolean in this record; closing it persists
 until the owner reopens it. These survive restart/logout; demo controls never read or write them.
@@ -781,11 +863,16 @@ no audio is retained. Preview levels remain session-only.
 
 Loaded thread navigation shares the 4,000-entry account navigation and 4 MiB normalized navigation budgets. Incoming thread syncs additionally cap combined parent/thread entries at 4,000 and normalized snapshot metadata at 2 MiB; wire JSON remains capped at 4 MiB. Removed-member arrays are capped at 4,000 and are discarded after checking the owner. Navigation/member lists are session-only; selected thread messages/drafts reuse existing account history/draft storage. Actual accepted thread removals enqueue the existing account-wide history clear, preserving drafts; ignored, empty-scope and rename-only events do not clear disk history. This coarse invalidation trades refetch cost for simpler deletion, without new tables or workers.
 
+Draft undo snapshots stay in memory for the active composer. They use egui's
+bounded undo stack and are discarded when the conversation or session changes.
+Undo can restore submitted text to the draft without changing the pending or
+sent message. Ordinary draft persistence applies after the user restores text.
+
 The owner explicitly withdrew the no-storage policy on 2026-09-09. Local files, SQLite, saved drafts, settings and caches are permitted. The implementation persists **history with embeds, attachments and mentioned users; avatar/server-icon/banner/preview images; drafts; appearance; reading/layout preferences; and the login token**. Normal window size and supported outer position are retained in the bounded device-local app_preferences singleton.
 
 | Data | Location / bound | Removal |
 |---|---|---|
-| Discord token | OS credential store by default, service `cz.viceverse.serein`; packaged builds use account `discord-session` for the session restored on launch and `discord-session.<account id>` for each remembered account, while default source builds use the corresponding `discord-session.development` names; at most 2048 bytes each. A per-account entry is written once, when the roster records none, and rewritten only for a token the owner just supplied: on macOS every access to an existing entry is governed by that item's keychain ACL | Explicit logout / Forget saved login removes both entries for that build profile's account; forgetting or pruning a saved account removes its per-account entry; invalid-token expiry also requests deletion. The explicit plaintext fallback below shares these removal paths |
+| Discord token | OS credential store by default, service `cz.viceverse.serein`; packaged builds use account `discord-session` for the session restored on launch and `discord-session.<account id>` for each remembered account, while default source builds use the corresponding `discord-session.development` names; at most 2048 bytes each. A per-account entry is written once, when the roster records none, and rewritten only for a token the owner just supplied: on macOS every access to an existing entry is governed by that item's keychain ACL | Explicit logout / Forget saved login removes both entries for that build profile's account; forgetting or pruning a saved account removes its per-account entry; invalid-token expiry also requests deletion. The no-keyring plaintext fallback below shares these removal paths |
 | Remembered accounts (switcher) | `accounts` table in `client.sqlite3`: at most 8 rows of account ID, username, display name (64 bytes each), avatar hash, last-use timestamp and a flag recording whether the credential store holds that account's entry; no token | Logging out of, or forgetting, that account; the least recently used row is pruned past 8, taking its token and cached data with it |
 | History and drafts | `SEREIN_DATA_DIR/client.sqlite3` when an absolute override is set; otherwise `dirs::data_local_dir()/serein-development/client.sqlite3` for default source builds and `dirs::data_local_dir()/serein/client.sqlite3` for packaged builds | Clear cached history also clears service images and keeps drafts; logout clears the authenticated account’s history and drafts |
 | Messages | 500 per window, at most 20 stored channel windows globally, 48 MiB estimated text/metadata; SQLite main database capped at 64 MiB. A window that reaches its channel's first message also stores that message ID, so the channel introduction can show with the cached window | Oldest touched channel evicted transactionally, with its first-message ID |
@@ -796,22 +883,31 @@ The owner explicitly withdrew the no-storage policy on 2026-09-09. Local files, 
 | Drafts | 64 globally, at most 2 MiB content; each draft at most 8192 UTF-8 bytes | Clear draft, confirmed send, or account logout |
 | Appearance | One application-wide SQLite row: Light or Dark; absent means System | Select System to remove the override; retained across account logout |
 | Reading/layout | One application-wide SQLite row with bounded scalar fields, including the double-click reaction opt-in and Unicode preset | Reset reading and layout removes only this override; retained across account logout |
+| Blocked/ignored timeline presentation | Two booleans in the existing bounded device `app_preferences` singleton, both off for new and older preferences. They hide visible known-blocked rows and optionally known-ignored rows. No author ID set, message ID set, relationship copy or hidden-message body is stored; existing retained messages and service read state are unchanged. | Retained across restart/logout; Reset chat or disabling the controls restores the native display unless the `HiddenBlockedMessages` extension tweak is enabled, which keeps blocked rows hidden; demo changes remain in memory |
 | Theme preset | One application-wide SQLite row (`theme_variant`, ≤32-byte key such as `onyx`); absent means Default | Select Default to remove it; unknown keys are ignored; retained across account logout |
 | SQLite working files | DELETE journal mode, in-memory temporary tables, 2 MiB page cache; transaction journal may temporarily add disk usage | SQLite transaction completion; normal SQLite crash recovery |
 | Voice credentials, DAVE identities/keys and PCM/Opus audio | Session memory only; one call, bounded media queues; no recording or audio cache | Hangup, failure, logout and application teardown; no forensic-erasure claim |
 | Audio devices, input profile/custom processing, push-to-talk and gain | Device-wide `app_preferences` SQLite singleton, bounded to 16 KiB; device names ≤1,024 bytes each | Retained across restart/logout; demo changes remain in memory |
+| Confirm before switching calls | Boolean `confirm_call_switch` in the existing device-wide `app_preferences` singleton; defaults on, including older saved preferences | Retained across restart/logout; off joins another call without the "Switch calls?" prompt; demo changes remain in memory |
 | Automatic emoticon conversion | Boolean in the existing device-wide `app_preferences` singleton; defaults off, including older saved preferences | Retained across restart/logout; converts standalone emoticons on message send/edit; demo changes remain in memory |
-| Preload on hover | Boolean in the existing device-wide `app_preferences` singleton; defaults on, including older saved preferences | Retained across restart/logout; off stops conversation, profile and GIF picker preloads; demo never preloads conversations or profiles |
+| Preload on hover | Boolean in the existing device-wide `app_preferences` singleton; defaults off (the official client sends no such requests); a value already saved is kept, and preferences saved before the setting existed read as off | Retained across restart/logout; off stops conversation, profile and GIF picker preloads; demo never preloads conversations or profiles |
 | Collapsed message requests | Boolean in the existing device-wide `app_preferences` singleton; defaults open, including older saved preferences | Retained across restart/logout; only the home list section folds, pending requests remain accessible from its header |
+| Steady refresh rate | Boolean in the existing device-wide `app_preferences` singleton; defaults off, including older saved preferences | Retained across restart/logout; applies immediately; demo changes remain in memory |
+| Steady refresh rate offer answered | Boolean in the existing device-wide `app_preferences` singleton; defaults unanswered, including older saved preferences | Retained across restart/logout; set by either answer to the one-time G-SYNC offer or by turning the setting on; unreadable preferences count as answered; demo changes remain in memory |
 | Authentication page | Wry incognito on Windows/macOS; ephemeral WebKit6 NetworkSession on Linux, destroyed on token handoff/cancel/timeout | Platform engine teardown; OS artifacts not promised erased |
 
-Typical packaged-build database directories: macOS `~/Library/Application Support/serein`, Windows `%LOCALAPPDATA%/serein`, Linux `$XDG_DATA_HOME/serein` or `~/.local/share/serein`; default source builds use the sibling `serein-development` directory. An absolute `SEREIN_DATA_DIR` selects the root for SQLite, image caches, extensions and detectable-game metadata; an empty or relative override disables those stores instead of falling back to production data. `cargo xtask package` disables the development feature, so distributed executables use the packaged-build directory and credential namespace. Newly created Unix data directories are private (0700); existing override permissions are preserved. Database contents are **not encrypted by Serein**. OS token protection does not encrypt history, backups or drafts, and the override does not relocate OS credential entries. Opted-in plaintext login files use the selected data root.
+Typical packaged-build database directories: macOS `~/Library/Application Support/serein`, Windows `%LOCALAPPDATA%/serein`, Linux `$XDG_DATA_HOME/serein` or `~/.local/share/serein`; default source builds use the sibling `serein-development` directory. An absolute `SEREIN_DATA_DIR` selects the root for SQLite, image caches, extensions and detectable-game metadata; an empty or relative override disables those stores instead of falling back to production data. `cargo xtask package` disables the development feature, so distributed executables use the packaged-build directory and credential namespace. Newly created Unix data directories are private (0700); existing override permissions are preserved. Database contents are **not encrypted by Serein**. OS token protection does not encrypt history, backups or drafts, and the override does not relocate OS credential entries. Fallback plaintext login files use the selected data root.
 
-The app writes no background log, analytics, crash upload, saved password or MFA ticket. Plaintext login files require the explicit opt-in described below. A separate credential-free CDN downloader loads visible avatars, server icons, profile banners and validated service-proxied message images. Build outputs, this documentation, synthetic test databases and package files are development artifacts.
+The app writes no background log, analytics, crash upload, saved password or MFA ticket. Plaintext login files are written only on systems without any OS keyring, as described below. A separate credential-free CDN downloader loads visible avatars, server icons, profile banners and validated service-proxied message images. Build outputs, this documentation, synthetic test databases and package files are development artifacts.
 
-Settings › Storage offers **Save login in plaintext without a keyring**, disabled for
-new and migrated preferences. With explicit consent, failed or timed-out OS saves
-fall back to `<data dir>/plaintext-login/<entry>`. The token is unencrypted and can
+When no OS credential store exists at all (for example Linux without any Secret
+Service provider), saved logins fall back to `<data dir>/plaintext-login/<entry>`
+automatically; there is no setting. That only happens on Linux, when the session has no
+D-Bus session bus (no address and no socket where zbus looks for one), or the bus answers
+that neither `org.freedesktop.secrets` nor a KWallet daemon is owned or activatable. A keyring that exists but is
+locked, refuses its session or the write, times out, or a bus that cannot be asked, never
+causes a plaintext save. Absence is rechecked before every save, even within the 15-second
+retry interval. The token is unencrypted and can
 be read by software running as the same user, administrators and backups. Unix
 storage requires a nonsymlink 0700 directory and 0600 regular files; Windows uses
 the user data directory's inherited ACL. Files are published through exclusively
@@ -820,34 +916,32 @@ created temporary files and atomic replacement. There are at most ten secret fil
 2,048 token bytes each, plus at most 64 empty authority markers. Directory scans admit
 at most 75 files, including interrupted temporary writes;
 new saves fail visibly at the limit. Startup and Forget remove interrupted writes.
-A plaintext file is authoritative over an older OS entry. A successful subsequent
-OS save removes the plaintext copy. Empty `.stale-<entry>` markers contain no token
+A plaintext file is authoritative over an older OS entry. Every save first writes the
+entry's marker and removes any plaintext copy, then writes the new token to a file only
+once no OS store is confirmed; a successful OS save then clears the marker, and a refused
+one leaves it, so neither an older OS entry nor an older file restores on launch. Empty `.stale-<entry>` markers contain no token
 and prevent stale or late OS writes from restoring an account after plaintext
 removal; markers clear after confirmed OS replacement/deletion. A coalesced committed-roster
 snapshot removes orphaned per-account secrets and markers, retaining at most eight
 remembered IDs plus the current account. Up to ten newly saved account IDs remain
 protected until a later committed roster acknowledges them, so a delayed older
 snapshot cannot erase a new saved login. Forgotten per-account slots can also clear
-when no OS store exists. Disabling removes secret
-files immediately in worker order, retains these bounded markers, and retries
-failed cleanup on the next startup. Forget also removes plaintext while disabled.
-Deletion is not forensic erasure. Proxy credentials remain OS-store-only.
+when no OS store exists. Forget removes the plaintext copy and retains the bounded
+markers. Deletion is not forensic erasure. Proxy credentials remain OS-store-only.
 
 Login credential IO uses one worker for local operations and one native keyring
 worker, with at most one active and one queued native request. Each native request
 has a five-second wait budget; an unresponsive provider can retain those bounded
 requests and their zeroizing secrets until it returns or the process exits. Late
 results cannot replace a newer authoritative plaintext entry. Expired queued native requests are skipped. Forget writes an empty authority marker
-even when plaintext fallback is disabled, before attempting native deletion. The current login
-shares the connection's secret allocation until session teardown so enabling or
-re-enabling fallback can save it without another authentication. Demo never opens
+before attempting native deletion. Demo never opens
 these stores. These are synthetic implementation checks, not live keyring evidence.
 
 SQLite work is serialized on a worker. Normal startup opens the database to load appearance and reading/layout preferences before authentication; `--demo` does not open the account database or credential store. Extension catalog refresh, previews and selected package installs may download public GitHub content; extension files use a separate bounded temporary demo profile. Schema version 8 adds the bounded reading/layout singleton while preserving author metadata, embeds/suppression, attachments, mentioned users and unsupported-content presence bits; older history and drafts remain readable. Embed and attachment JSON are each capped at 256 KiB per message; mentioned users are capped at 100 entries and 128 KiB JSON. All three contribute to eviction accounting. Signed original/preview URLs and mention names/avatar hashes may be retained in unencrypted cached message metadata. Draft save status is visible; a full queue or disk failure is reported and must not be described as saved. An interrupted send may leave a saved draft for content Discord already accepted: recovered text never automatically sends. Normal close waits for queued store work if necessary; logout orders one transactional account deletion after earlier writes. Deletion is not a forensic erasure guarantee.
 
 Saved recovery text prefers the current nonempty draft, otherwise the most recent unresolved send in that channel. Only a matching own-author/channel/nonce confirmation updates this recovery record. This is one recovery draft per channel, not a durable multi-message outbox; additional unresolved sends remain in RAM and the close prompt warns before discarding them. Incoming hidden-channel events do not rewrite the active cache; accepted active-view changes are coalesced into at most one snapshot per event-drain pass.
 
-Source checks verify disabled eframe persistence, disabled REST cookies, one renderer, and an ephemeral webview request. egui-wgpu 0.36.2 creates its render pipeline with `cache: None`. Avatar decoding and disk I/O run on a dedicated worker; egui receives bounded decoded results. These are chosen implementation settings, **not a renewed no-storage requirement**.
+Source checks verify disabled eframe persistence, REST cookies limited to the Discord device store, one renderer, and an ephemeral webview request. egui-wgpu 0.37.0 creates its render pipeline with `cache: None`. Avatar decoding and disk I/O run on a dedicated worker; egui receives bounded decoded results. These are chosen implementation settings, **not a renewed no-storage requirement**.
 
 Offline SQLite tests exercise real temporary-file reopen, schema upgrade, appearance reset, read-only failure, draft capacity rollback, account isolation, 20-channel eviction and atomic logout rollback/deletion. They remove their synthetic test files. OS credential-store and webview write tracing remain unverified. Windows WebView2 may create user-data/runtime artifacts even for InPrivate mode; this must be measured, and old WebView2 runtimes that ignore incognito must not be claimed ephemeral. No zero-byte storage claim is made.
 
@@ -940,7 +1034,7 @@ Conversation search queries and result snippets are session-only, limited to one
 
 Archived-thread pages share the same exclusive read/result slot with search and pins. At most 25 channel summaries / 64 KiB are retained from a response capped at 512 KiB; member payloads are ignored. Request/next cursors are fixed-size timestamps or IDs. Pages and cursors are not persisted. Opening admits one transient channel within existing account item/byte navigation limits, then uses ordinary bounded history caching. Leaving retires transient navigation, not saved drafts or cached history; explicit revocation still invalidates inaccessible content. No archive directory cache, background paging or added worker queue exists.
 
-Pinned-message summaries share search's single session-only 25-item / 64 KiB result slot and 512 KiB response limit. Manual older-page navigation replaces that slot instead of accumulating results; two optional fixed-size timestamp cursors track the request and next page. Failed older requests can be retried deliberately, with no background retry. Opening a result uses ordinary bounded history caching; pin snapshots/cursors are not written to SQLite. PR screenshots are synthetic development evidence and are excluded from packaged documentation.
+Pinned-message summaries share search's single session-only 25-item / 256 KiB result slot and 512 KiB response limit. Manual older-page navigation replaces that slot instead of accumulating results; two optional fixed-size timestamp cursors track the request and next page. Failed older requests can be retried deliberately, with no background retry. Opening a result uses ordinary bounded history caching; pin snapshots/cursors are not written to SQLite. PR screenshots are synthetic development evidence and are excluded from packaged documentation.
 
 Uploads do not persist local source paths, signed staging targets or file bytes. Pending filename/size labels remain bounded session metadata; existing recovery drafts retain only composed text, so retrying an attachment requires selecting the source again. Files are opened for reading and checked for observable size/modification changes; this is not an immutable snapshot guarantee. Cancellation stops the local job, but bytes already uploaded to Discord staging may remain there without a created message; no remote cleanup or retention guarantee is claimed. Completed messages and their returned attachment metadata can enter the existing bounded history cache. The OS file picker may retain OS-managed recent-location history. No new application log or hidden upload recovery store is introduced.
 
@@ -985,6 +1079,11 @@ reset releases the cache. No catalog strings or image pixels are duplicated.
 
 Channel obfuscation and accepted READY removals invalidate inaccessible history using the existing
 account-wide ClearHistory operation; readable-to-unsupported channel changes count as removal.
+A gateway resync after READY is not a removal: it used to wipe the account's cached history on every
+reconnect, sleep/wake or network blip, while the replacement READY snapshot already re-derives what
+stays readable and cached history still hydrates only behind current navigation and permission
+decisions. Revocations that arrive as permission, unavailability or thread-removal events, or as a
+readable-to-unsupported change, still queue the clear.
 This deliberately trades a broader history refetch for no new per-channel deletion API. Cache
 hydration requires the current request, a pending empty loading view, a loaded text channel and
 matching message channel IDs. Late disk/HTTP responses cannot refill a revoked view. Drafts remain
@@ -1303,7 +1402,9 @@ an Ogg header prefix of at most 256 KiB and packets of at most 1 MiB. The existi
 8–96 kHz; these do not allocate a whole decoded clip. MP3 ID3 tags are skipped
 without decoding; WAV metadata is removed before demuxing. No media files or playback preferences
 are persisted. Playback stops when its card leaves view, the attachment changes,
-the conversation changes, the window is minimized/occluded, or the session ends.
+the conversation changes, the window hides to the tray, closes, or the session
+ends. Minimizing keeps attachment audio playing, like a call, while video stops
+with the window out of sight.
 An atomic generation gate mutes obsolete output; the single worker releases its
 stream/buffers on cancellation. Pausing retains only bounded buffered audio;
 seeking replays decoding from the start instead of retaining the file.
@@ -1409,7 +1510,9 @@ not blanket session-bus access. No Discord identifiers, presence or secrets ente
 
 Close keeps the process running only with an available tray. X11 supports hiding;
 native Wayland receives a compositor-controlled minimize request and is not falsely
-marked hidden. Show and Quit restore first; Quit defers to a UI pass so existing
+marked hidden. niri and Sway (detected by `NIRI_SOCKET`/`SWAYSOCK`) ignore that request,
+so Close there follows the ordinary exit checks and the custom title bar omits Minimize.
+Show and Quit restore first; Quit defers to a UI pass so existing
 unsaved-work and cleanup checks can run. Cancelling Quit restores close-to-tray behavior.
 
 While local game sharing is enabled, one cancellable account-settings operation reads
@@ -1440,10 +1543,17 @@ Native video decoding is memory-only. One lazy worker handles the latest request
 with a replaceable pending request and cancellation fencing. The network source retains
 up to eight 256 KiB ranges (2 MiB, including an in-flight range); responses are checked for exact range/total/body lengths and reject
 redirects and content encoding. Encoded attachment size is capped at 100 MiB.
-The application queues at most two decoded frames (1080p NV12 on macOS and Linux,
-RGBA on Windows), one replaceable display frame, one GPU texture with its planes, one second of stereo float PCM (at most 768,000 bytes), and one decoded
-audio packet plus at most two seconds of timestamp-gap silence. Each native decoded
-sample is rejected above 16 MiB before copying. OS decoder/GPU allocations are additional
+Source resolution is negotiated separately from the playback surface: larger sources are scaled
+by the native backend before entering application queues. This does not increase the decoded
+frame budgets. macOS reuses one additional bounded NV12 destination for native scaling;
+native codec/device allocations are additional and can reject unsupported sizes.
+Linux's post-scale video branch queue is bounded to four buffers and 40 MiB, plus the existing
+four-buffer appsink. No unscaled video queue is inserted ahead of the scaler.
+The application queues at most two decoded frames (up to 4K, 3840×2160 worth of pixels in a
+3840-pixel square: NV12 on macOS and Linux, RGBA on Windows), one replaceable display frame, one GPU texture with its planes, one second of stereo float PCM (at most 768,000 bytes), and one decoded
+audio packet plus at most two seconds of timestamp-gap silence. Each native compressed or
+YUV sample is rejected above 16 MiB, and each Windows RGB frame above 40 MiB, before copying.
+At 4K the two queued frames are at most about 25 MiB as NV12 or 64 MiB as RGBA. OS decoder/GPU allocations are additional
 and are released with the player. No file cache or media URL/byte diagnostics are written.
 
 
@@ -1790,7 +1900,7 @@ and cleanup still apply. Existing selected files take the regular composer send 
 ### Local camera settings preview
 
 The explicit settings preview shares the process-wide single camera-worker limit with
-calls. It retains one 640×480 RGBA picture (1,228,800 bytes), one UI texture and its
+calls. It retains one 1280×720 RGBA picture (3,686,400 bytes), one UI texture and its
 upload copy, alongside the existing bounded native capture/encoding buffers. It has
 no network sender, recording or persistent storage. Device choices stay session-local;
 discovery retains at most 32 IDs/names (136 KiB). Closing Voice & Audio, changing the
@@ -1886,18 +1996,46 @@ a 64 KiB decompression/window limit and shares the media worker’s eight decode
 permits, 1,024-item bounded requests and 128-item / 128 MiB result queue. No runtime
 network or disk cache is used for this bundled artwork, including in offline demo.
 
+## Plugin start screen (preview)
+
+One device-level file, `extensions/start-screen.json` (in the temporary demo profile
+under `--demo`), keeps the start screen that the enabled plugin granted `start_screen`
+last set: the owning plugin id, the SHA-256 account key that also names that account's
+extension directory (no account identifier), and the validated screen. It is read once
+at launch, before authentication and without running plugin code, and holds at most
+229 KiB (234,840 bytes): the base64 of the 160 KiB packed-frame limit (about 214 KiB) plus
+16 KiB for the JSON structure, text, palettes, window size and owner, so the largest valid
+screen (about 217 KiB) always fits. A missing, oversized or invalid file shows the default
+screen. When several plugins set one, the lowest plugin id wins. Writes replace the file
+atomically on a short-lived background thread, one at a time with only the newest pending
+value queued, so rendering never waits for them. A failed write keeps its value and is
+retried on later frames, up to three attempts with a delay before later retries; a screen
+over the file budget is never retried, because no attempt can fit it. The desktop's close
+gate waits for a queued or in-flight write before exiting. Disabling, removing or failing
+the owning plugin, revoking its grant, ending its account session (which removes that
+account's plugins) or its explicit `start_screen: null` removes the file or hands the
+screen to the next plugin. In memory the accepted screen keeps its value as set (base64
+frames of at most
+about 214 KiB) and, decoded once when it is loaded or accepted, one palette-index byte per
+cell of every frame: at most 640 KiB for the 160 KiB packed limit. While the start screen
+shows, each of its at most four images has one reused texture of at most 160×160 cells
+(100 KiB RGBA), all released once the start screen is gone. Its `window` size is clamped to
+the monitor and centered while the screen shows and is never saved: placement sampling pauses,
+and the user's own size, position and maximized state, kept in memory, return once no plugin
+size applies.
+
 ## Native camera format selection
 
 Camera input selection is limited to 1280×720 except DirectShow, which preserves
 its existing bounded 1920×1080 fallback for virtual cameras, while
-encoded/preview output remains 640×480 at most 15 fps. macOS scans at most 256 native
+encoded/preview output is 1280×720 at most 30 fps. macOS scans at most 256 native
 formats and 256 frame-rate ranges per format on its camera worker. Windows scans
 at most 256 native media types; DirectShow retains one callback frame of at most
 8,294,400 bytes and validates at most eight driver buffers of that size. Linux
 probes two pixel formats without starting capture, retains at most two candidates,
 and preserves its existing four 4-MiB mapping ceiling and 4-MiB JPEG decode limit.
-Nonmatching Linux pictures add at most 2,764,800 native RGB bytes, 921,600 fitted
-RGB bytes and 921,600 output RGB bytes. No camera files or persistent metadata
+Nonmatching Linux pictures add at most 2,764,800 native RGB bytes, 2,764,800 fitted
+RGB bytes and 2,764,800 output RGB bytes. No camera files or persistent metadata
 are introduced. Native driver allocations remain outside these application limits.
 
 Linux system appearance retains one atomic preference and at most one portal
@@ -1996,3 +2134,15 @@ the native projection retains its existing URL and allocated-byte limits.
 Schema 28 adds the device-wide double-click reaction preset to the reading settings singleton. The bounded index selects one of six Unicode emoji, defaults to ❤️, and persists independently of session emoji recommendations.
 
 Schema 29 adds a bounded boolean opt-in for double-click reactions, disabled for new and migrated settings. The selected Unicode preset is retained while disabled; Reset chat restores the disabled default.
+
+## REST admission (November 12, 2026)
+
+Each authenticated REST adapter retains at most 128 route mappings and 128 admission
+slots in RAM. Entries contain fixed-size hashes, counters and deadlines; no route
+strings, bucket headers, IDs, tokens or payloads are retained by this tracker. The
+combined vector backing allocation is capped at 16 KiB. Busy slots and unexpired
+cooldowns are never evicted to admit another route. Idle expired mappings are
+reused; a full active tracker returns a local capacity failure. Session teardown
+drops the tracker. The existing semaphore allows at most four admitted REST
+requests; caller queues retain their own bounds. There is no new disk storage
+or logging.

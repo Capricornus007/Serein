@@ -30,7 +30,8 @@ settings menu (swatch row) and persist in the application-wide SQLite `theme_var
 to the light/dark appearance; unknown keys fall back to Serein. The keys written by earlier
 builds (`onyx`, `ash`, `midnight-blurple`, `crimson-moon`, `forest`, `sunset`) still resolve to
 their renamed presets, so a stored preference survives the rename. `--demo --demo-theme=<key>` and
-`--demo-light` open fixtures in a preset for screenshots.
+`--demo-light` open fixtures in a preset for screenshots; `--demo-accent=rrggbb` previews a custom
+primary colour.
 
 Message cards use a thin tint only on the conversation surface when chat is translucent.
 Search previews, profile code blocks, component modals and opaque component containers keep
@@ -71,6 +72,13 @@ binning on. Dark mode remaps coverage with `FontColorTransferFunction::Gamma(0.5
 mode leaves the transfer function off. Inter faces set `FontTweak.hinting` to `Some(false)`.
 The bundled faces remain upstream's hinted TrueType builds. See `assets/README.md`.
 
+Each ramp suits text that contrasts with its appearance: light on dark in dark mode, dark on
+light in light mode. While a theme's accent text falls on the far side of its accent, such as
+black on a light purple, `design::ink_family` lays out text on that fill in twin faces that
+carry the other ramp, so labels keep the designed weight instead of the ramp for the wrong
+polarity. The twins share their sources' bytes, lay out exactly like them and are published
+only while such a palette is active.
+
 ## Layout
 
 - 36px title strip (`base`): hidden native title bar on macOS with traffic lights inline, centred
@@ -92,9 +100,18 @@ The bundled faces remain upstream's hinted TrueType builds. See `assets/README.m
 - Conversation header (48px): channel glyph or DM avatar, semibold name, then icon buttons
   (reload, threads/archive, pins, member list toggle), a 144px search field and DM call/voice
   controls. A thin notice strip appears only for loading/stale/archive/history states.
+- Search → More filters → Date uses removable calendar rows. Before and After can be
+  combined into a range. During matches one day, with UTC boundaries consistent with
+  typed date filters. Date changes take effect when Apply filters is selected.
 - Timeline: 16px gutters, 40px avatars, content at 72px, medium-weight author names, 12px muted
   timestamps, `hover` row highlight, date dividers with a centred label, red "New messages"
-  divider, floating hover toolbar (react, reply, edit, more) overlapping the row above.
+  divider, floating hover toolbar overlapping the row above. Normal hover follows quick
+  reactions → Translate → Add Reaction → Edit → Reply → More. Shift hides quick reactions and More
+  and exposes Copy ID/Link, Mark Unread, Pin, Reply, Translate, Add Reaction, Edit, Forward, then a
+  red Delete. Right-click and Shift+F10 retain the full menu in either mode. Copy message stays in
+  that menu. Translate hands at most 2 KiB of the selected text to the ordinary external-link
+  confirmation flow for Google Translate in the user's browser; Serein does not make a translation
+  request itself. A bookmark is not shown because Serein has no bookmark store/service path.
 - Composer: rounded `raised` bar with attach (+), placeholder `Message #channel`, emoji picker
   and send icons; a character counter appears within 200 characters of the limit.
   Typing `@game` offers a game-search option. Selecting it leaves an `@game` filter chip
@@ -106,6 +123,17 @@ The bundled faces remain upstream's hinted TrueType builds. See `assets/README.m
   a failed lookup. Empty or loading results leave Enter available to send the draft and
   Tab available for normal focus navigation. The catalog also resolves game references
   in messages and reply previews.
+  Leading `@silent` is offered in autocomplete for new messages and shows a quiet-send
+  indicator below the editor; confirmed messages carrying the suppression flag show the
+  same indicator. `@time` opens a native timestamp dialog without sending or changing the
+  draft. Date, time and an explicit UTC offset start from the current local clock. The
+  dialog offers the default timestamp format and all nine documented Discord styles, with a local
+  preview and raw syntax. Insert replaces only the original shortcut in the unchanged
+  draft; Cancel/Escape preserves it. Conversation, account or edit-target changes close
+  the dialog. The shortcut also works while editing a message; `@silent` remains literal
+  in edits and is not suggested there.
+  Escape that nothing else claims (no overlay, popup, picker, edit, reply or other focused
+  field) marks the open channel read, clears the New Messages bar and returns to the present.
 - Member list (240px): ONLINE/OFFLINE eyebrows with counts; group DMs show a localized
   Members — N heading including the current account, updated with participant changes. 42px rows with
   presence dots, custom status and hover fill; opens a Members window on narrow layouts.
@@ -116,6 +144,19 @@ description, using the active palette. Loading, unavailable, incomplete and hist
 pages keep their existing status treatment; pending messages suppress the welcome.
 `--features demo -- --demo --demo-empty-channel` previews this state offline;
 `--demo-empty-channel-long` exercises a long Unicode name and `--demo-light` selects light mode.
+
+Loading states are static skeletons from `crates/ui/src/skeleton.rs`: one fill colour (card and
+panel frames and form controls use fixed lighter tints of it, so the data on them stays
+legible), the real headings kept, and one accessible label per region. Action and media spinners
+remain. Avatars, server and group icons, badges, role and app icons, game covers and banners
+show a neutral placeholder while their image downloads, and initials, the generic glyph or the
+fallback colour only once the image failed or stalled for 30 s.
+
+`--demo-loading` leaves every fixture fetch unanswered, so loading states stay on screen; it also
+withholds the synthetic artwork (avatars, icons, badges, covers, banners) and keeps open profile
+cards loading. It combines with the surface flags (e.g. `--demo-pins`, `--demo-gifs`,
+`--demo-server-settings`). `=partial` instead keeps the latest history page and the first People
+rows with their artwork, so only older history and further People rows stay pending.
 
 Channel references and bare Discord message links share one inline pill. The leading icon
 distinguishes text, announcement, voice, thread, forum, forum post, direct and group
@@ -133,8 +174,11 @@ fixture; `--demo-light` selects the light appearance.
 
 Icons are [Phosphor Icons](https://phosphoricons.com) 2.1.1 (MIT) in the fill/bold weights,
 rasterized once into `assets/icons/atlas.png` (37 white glyphs in 64px cells) and tinted at
-draw time by `crates/ui/src/icons.rs`; there is no icon font. Provenance and the regeneration
-command are in `assets/icons/README.md`. The profile popout keeps its 300px Discord-style card.
+draw time by `crates/ui/src/icons.rs`; there is no icon font. Standard icon buttons use a 70%
+glyph/hitbox ratio (20px on a 28px button), quick reactions use 22px idle/24px hovered glyphs,
+and Delete uses its semantic danger color. `style.icon_size` scales shared glyphs by a bounded
+16–24px baseline without resizing hit regions. Provenance and the regeneration command are in
+`assets/icons/README.md`. The profile popout keeps its 300px Discord-style card.
 
 Shortcut capture also accepts egui's browser, media and system keys, including Caps Lock,
 Pause and the macOS Fn key, when the OS delivers them to the focused window. These bindings
@@ -145,8 +189,18 @@ Voice follows Discord's call screens: a black stage with 80px participant avatar
 above the conversation) or 16:9 tiles with name badges (guild channels), a bottom control bar
 of dark pills (mute with settings chevron, camera, screen share, activities, soundboard, more)
 and a red hang-up button, a green "In a call" badge in the header, mute/deafen toggles in the
-account card, and a "Voice Connected" panel above it while connected. Camera, screen share,
-activities and soundboard are shown disabled: Serein has no such features.
+account card, and a "Voice Connected" panel above it while connected. While this device's
+screen share is capturing, a live section above "Voice Connected" shows the source, chosen
+height/frame rate and a stop control. Activities and soundboard are shown disabled.
+
+Settings > Chat also offers an original native adaptation of Equicord's `noBlockedMessages`
+behavior (upstream reference `0d4da19faff378b7f62fd7fd31e78499a5e03e5b`, GPL-3.0-or-later), not
+its renderer patches or another restrictions manager. The default-off preference filters visible
+rows from known blocked authors through the existing bounded timeline iterator; a second option
+includes known ignored authors. It covers thread starters and removes the row from virtual-list
+measurement rather than leaving blank space. Unknown relationship state stays visible, retained
+messages are unchanged, and unread/read behavior is not rewritten. Both choices are device-local
+and survive restart; no new endpoint, account list, per-message ID store or server write exists.
 
 ## Verification notes
 

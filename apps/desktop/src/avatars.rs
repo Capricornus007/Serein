@@ -28,31 +28,9 @@ const ANIMATION_ALLOC: u64 = 3 * 2048 * 2048 * 4;
 const QUEUED: usize = 1024;
 const RESULT_BYTES: usize = 128 * 1024 * 1024;
 fn is_animated_key(key: &str) -> bool {
-	if key.starts_with("anim:") {
-		return true;
-	}
-	if let Some(cosmetic) = Cosmetic::parse(key) {
-		return cosmetic.animated();
-	}
-	if let Some(value) = key.strip_prefix("banner-") {
-		return value
-			.split_once('-')
-			.is_some_and(|(_, hash)| hash.starts_with("a_"));
-	}
-	if let Some(value) = key.strip_prefix("member-banner-") {
-		let mut parts = value.split('-');
-		return parts.nth(2).is_some_and(|hash| hash.starts_with("a_"));
-	}
-	if let Some(value) = key.strip_prefix("member-avatar-") {
-		let mut parts = value.split('-');
-		return parts.nth(2).is_some_and(|hash| hash.starts_with("a_"));
-	}
-	if let Some((id, hash)) = key.split_once('-')
-		&& id.parse::<Id>().is_ok()
-	{
-		return hash.starts_with("a_");
-	}
-	false
+	key.starts_with("anim:")
+		|| Cosmetic::parse(key).is_some_and(Cosmetic::animated)
+		|| ui::is_hover_animated_key(key)
 }
 fn encoded_limit(key: &str) -> usize {
 	if let Some(cosmetic) = Cosmetic::parse(key) {
@@ -342,8 +320,8 @@ pub struct AvatarResult {
 
 impl AvatarResult {
 	fn bytes(&self) -> usize {
-		let pixels =
-			|image: &egui::ColorImage| image.pixels.capacity() * size_of::<egui::Color32>();
+		// egui hides the buffer's capacity; every decoder here builds an exactly sized one.
+		let pixels = |image: &egui::ColorImage| size_of_val(image.pixels());
 		size_of::<Self>()
 			+ self.key.capacity()
 			+ self.image.as_ref().map_or(0, pixels)
@@ -705,10 +683,7 @@ fn cdn_url(key: &str) -> Option<String> {
 	}
 	if let Some(id) = key.strip_prefix("app-icon-") {
 		let id: Id = id.parse().ok()?;
-		return Some(format!(
-			"{}/applications/{id}/rpc",
-			discord_api::api_v10_base()
-		));
+		return Some(format!("{}/applications/{id}/rpc", discord_api::api_base()));
 	}
 	if let Some(value) = key.strip_prefix("activity-") {
 		let (application, asset) = value.split_once('-')?;
@@ -1077,6 +1052,14 @@ fn proxy_base(source: &str) -> Option<url::Url> {
 	Some(url)
 }
 
+/// An audio link's proxied file: only Discord's media proxy (`/external/`) or attachment paths
+/// on Discord hosts, never the third-party origin itself.
+pub(crate) fn embed_audio_url(source: &str) -> Option<url::Url> {
+	proxy_base(source).filter(|url| {
+		url.path().starts_with("/external/") || url.path().starts_with("/attachments/")
+	})
+}
+
 fn valid_stream_key(key: &str) -> bool {
 	let mut parts = key.split(':');
 	parts.next() == Some("guild")
@@ -1241,10 +1224,10 @@ async fn run(
 	control.publish(&disks);
 	let client = (!bundled_only)
 		.then(|| {
-			reqwest::Client::builder()
+			wreq::Client::builder()
 				.https_only(true)
 				.no_proxy()
-				.redirect(reqwest::redirect::Policy::none())
+				.redirect(wreq::redirect::Policy::none())
 				.timeout(Duration::from_secs(15))
 				.connect_timeout(Duration::from_secs(5))
 				// Keep one warm connection per concurrent job so bursts skip new TLS handshakes.
@@ -1403,6 +1386,9 @@ async fn run(
 			_reservation: None,
 		}) => if !result { break },
 		}
+		if jobs.is_empty() && viewer.is_empty() && artwork.is_empty() && inline.is_empty() {
+			platform::memory::release_freed_memory();
+		}
 	}
 	jobs.abort_all();
 }
@@ -1471,7 +1457,7 @@ struct Job {
 	budget: Budget,
 	cache: Option<DiskReader>,
 	error: Option<&'static str>,
-	client: Option<reqwest::Client>,
+	client: Option<wreq::Client>,
 	cooldown: Instant,
 	/// Animated sources post their first frame here while the remaining frames decode.
 	early: ResultSender,
@@ -1563,7 +1549,7 @@ async fn load(job: Job) -> Loaded {
 }
 
 async fn fetch(
-	client: &reqwest::Client,
+	client: &wreq::Client,
 	key: &str,
 	url: String,
 	until: &mut Instant,
@@ -1693,7 +1679,7 @@ fn render_lottie(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn download(
-	client: &reqwest::Client,
+	client: &wreq::Client,
 	url: &str,
 	cooldown: &mut Instant,
 	limit: usize,
@@ -1701,11 +1687,14 @@ async fn download(
 	if Instant::now() < *cooldown {
 		return None;
 	}
-	let mut response = client.get(url).send().await.ok()?;
-	if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+	let response = client_core::fingerprint::discord_request(client.get(url), url)
+		.send()
+		.await
+		.ok()?;
+	if response.status() == wreq::StatusCode::TOO_MANY_REQUESTS {
 		let seconds = response
 			.headers()
-			.get(reqwest::header::RETRY_AFTER)
+			.get(wreq::header::RETRY_AFTER)
 			.and_then(|value| value.to_str().ok())
 			.and_then(|value| value.parse::<f64>().ok())
 			.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
@@ -1725,7 +1714,12 @@ async fn download(
 	}
 	let mut bytes =
 		Vec::with_capacity(response.content_length().unwrap_or(4096).min(limit as u64) as usize);
-	while let Some(chunk) = response.chunk().await.ok()? {
+	let mut response_body = std::pin::pin!(response.bytes_stream());
+	while let Some(chunk) = futures_util::StreamExt::next(&mut response_body)
+		.await
+		.transpose()
+		.ok()?
+	{
 		if bytes.len().checked_add(chunk.len())? > limit {
 			return None;
 		}
@@ -1898,15 +1892,19 @@ fn decode_motion_video(
 					pts,
 					picture,
 				}))) => {
+					if !index.is_multiple_of(stride) {
+						#[cfg(target_os = "linux")]
+						decoder.recycle(picture);
+						index += 1;
+						continue;
+					}
 					// Clip frames are resized and cached once, so the CPU conversion stays.
 					let (width, height, rgba) = picture.to_rgba()?;
+					#[cfg(target_os = "linux")]
+					decoder.recycle(picture);
 					let pixels = (width as usize).checked_mul(height as usize)?;
 					if width == 0 || height == 0 || rgba.len() != pixels.checked_mul(4)? {
 						return None;
-					}
-					if !index.is_multiple_of(stride) {
-						index += 1;
-						continue;
 					}
 					let image = image::RgbaImage::from_raw(width, height, rgba)?;
 					let image = resize_to(image, fit);
@@ -1920,7 +1918,10 @@ fn decode_motion_video(
 					}
 					if frames.len() >= budget.count || total + 2 * frame_bytes > budget.bytes {
 						frames = frames.chunks(2).map(|pair| pair[0].clone()).collect();
-						total = frames.iter().map(|(_, image)| image.pixels.len() * 4).sum();
+						total = frames
+							.iter()
+							.map(|(_, image)| image.pixels().len() * 4)
+							.sum();
 						stride *= 2;
 					}
 					let stored = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
@@ -2037,7 +2038,10 @@ fn decode_animation(
 						)
 					})
 					.collect();
-				total = frames.iter().map(|(_, image)| image.pixels.len() * 4).sum();
+				total = frames
+					.iter()
+					.map(|(_, image)| image.pixels().len() * 4)
+					.sum();
 				stride *= 2;
 			}
 			let image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
@@ -2410,7 +2414,7 @@ mod tests {
 			std::thread::sleep(std::time::Duration::from_millis(5));
 		};
 		assert_eq!(result.key, "emoji-unicode-0-128");
-		assert_eq!(result.image.unwrap().size, [128, 128]);
+		assert_eq!(result.image.unwrap().resolution(), [128, 128]);
 		assert!(result.error.is_none());
 		assert!(
 			worker
@@ -2504,13 +2508,13 @@ mod tests {
 		let decode = if legacy { legacy_decode } else { decode };
 		let started = Instant::now();
 		let image = decode(&bytes, &budget).expect("synthetic image decodes");
-		assert_eq!(image.size, [4096, 4096]);
-		assert_eq!(image.pixels.len(), 4096 * 4096);
+		assert_eq!(image.resolution(), [4096, 4096]);
+		assert_eq!(image.pixels().len(), 4096 * 4096);
 		std::hint::black_box(&image);
 		println!(
 			"image_decode_memory_workload legacy={legacy}, elapsed_ms={:.3}, retained_pixel_bytes={}",
 			started.elapsed().as_secs_f64() * 1000.0,
-			image.pixels.capacity() * size_of::<egui::Color32>()
+			size_of_val(image.pixels())
 		);
 	}
 
@@ -2626,13 +2630,8 @@ mod tests {
 			clear_partition: async_mpsc::channel(1).0,
 			usage: watch::channel(None).1,
 		};
-		let mut oversized = queued_image(1);
-		oversized
-			.image
-			.as_mut()
-			.unwrap()
-			.pixels
-			.reserve(RESULT_BYTES / 4);
+		// Smallest square whose pixels exceed the whole result budget.
+		let oversized = queued_image((RESULT_BYTES / 4).isqrt() + 1);
 		assert!(sender.send(oversized).await);
 		assert!(sender.send(queued_image(2)).await);
 		for _ in 0..3 {
@@ -2687,7 +2686,7 @@ mod tests {
 		let mut pixels = 0;
 		let mut charged = 0;
 		while let Ok(result) = receive.try_recv() {
-			pixels += result.image.as_ref().unwrap().pixels.capacity() * 4;
+			pixels += result.image.as_ref().unwrap().pixels().len() * 4;
 			charged += result.bytes();
 		}
 		eprintln!(
@@ -2715,9 +2714,9 @@ mod tests {
 		assert_eq!(frames.len(), 2);
 		assert_eq!(frames[0].0, std::time::Duration::from_millis(100));
 		assert_eq!(frames[1].0, std::time::Duration::from_millis(200));
-		assert_eq!(frames[0].1.size, [1, 1]);
-		assert_eq!(frames[0].1.pixels[0], eframe::egui::Color32::RED);
-		assert_eq!(frames[1].1.pixels[0], eframe::egui::Color32::GREEN);
+		assert_eq!(frames[0].1.resolution(), [1, 1]);
+		assert_eq!(frames[0].1.pixels()[0], eframe::egui::Color32::RED);
+		assert_eq!(frames[1].1.pixels()[0], eframe::egui::Color32::GREEN);
 		assert!(
 			super::decode_animation(&bytes[..100], &FrameBudget::legacy(160), |_| {}).is_none()
 		);
@@ -2770,7 +2769,7 @@ mod tests {
 		assert_eq!(
 			super::decode(&png, &Budget::legacy(ui::EMBED_EDGE))
 				.unwrap()
-				.size,
+				.resolution(),
 			[160, 160]
 		);
 		assert!(super::render_lottie(&vec![b' '; super::MAX_LOTTIE_ENCODED + 1]).is_none());
@@ -2833,7 +2832,7 @@ mod tests {
 			);
 			assert_eq!(
 				super::cdn_url("app-icon-7").as_deref(),
-				Some("https://discord.com/api/v10/applications/7/rpc")
+				Some("https://discord.com/api/v9/applications/7/rpc")
 			);
 			for key in [
 				"activity-0-8",
@@ -2942,9 +2941,9 @@ mod tests {
 		let frames = super::decode_animation(&bytes, &FrameBudget::legacy(128), |_| {}).unwrap();
 		assert_eq!(frames.len(), 2);
 		assert!(frames.iter().all(|(delay, image)| {
-			*delay == Duration::from_millis(100) && image.size == [128, 128]
+			*delay == Duration::from_millis(100) && image.resolution() == [128, 128]
 		}));
-		assert_ne!(frames[0].1.pixels[0], frames[1].1.pixels[0]);
+		assert_ne!(frames[0].1.pixels()[0], frames[1].1.pixels()[0]);
 	}
 
 	#[test]
@@ -2976,7 +2975,7 @@ mod tests {
 		assert!(
 			frames
 				.iter()
-				.map(|(_, image)| image.pixels.len() * 4)
+				.map(|(_, image)| image.pixels().len() * 4)
 				.sum::<usize>()
 				<= 8 * 1024 * 1024
 		);
@@ -3004,8 +3003,8 @@ mod tests {
 		let frames = super::decode_animation(&bytes, &FrameBudget::legacy(160), |_| {}).unwrap();
 		assert_eq!(frames.len(), 2);
 		assert_eq!(frames[0].0, std::time::Duration::from_millis(100));
-		assert_eq!(frames[0].1.size, [160, 80]);
-		assert_ne!(frames[0].1.pixels[0], frames[1].1.pixels[0]);
+		assert_eq!(frames[0].1.resolution(), [160, 80]);
+		assert_ne!(frames[0].1.pixels()[0], frames[1].1.pixels()[0]);
 		assert!(super::decode_animation(b"not a GIF", &FrameBudget::legacy(160), |_| {}).is_none());
 		assert!(
 			super::decode_animation(
@@ -3291,6 +3290,18 @@ mod tests {
 				"Unsafe or unsupported test URL was accepted"
 			);
 		}
+		// Audio links stream only through Discord's proxy, never from the linked origin.
+		assert!(embed_audio_url(
+			"https://media.discordapp.net/external/abcdefghijklmnopqrstuvwxyz/https/cdn.example.com/a/mix.mp3",
+		)
+		.is_some());
+		for source in [
+			"https://cdn.example.com/a/mix.mp3",
+			"https://cdn.discordapp.com/avatars/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png",
+			"https://media.discordapp.net.evil.test/external/abcdefghijklmnop/https/a/b.mp3",
+		] {
+			assert!(embed_audio_url(source).is_none(), "{source}");
+		}
 		assert!(embed_url(
 			"https://cdn.discordapp.com/guilds/1/users/2/avatars/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=2048",
 			2048,
@@ -3346,17 +3357,23 @@ mod tests {
 		let legacy = Budget::legacy;
 		assert!(decode(&png(1025, 1), &legacy(512)).is_none());
 		assert_eq!(
-			decode(&png(1024, 512), &legacy(512)).unwrap().size,
+			decode(&png(1024, 512), &legacy(512)).unwrap().resolution(),
 			[512, 256]
 		);
 		let media = budget("media:vs:2048x1024:https://cdn.discordapp.com/attachments/1/2/a.png");
-		assert_eq!(decode(&png(1024, 512), &media).unwrap().size, [1024, 512]);
+		assert_eq!(
+			decode(&png(1024, 512), &media).unwrap().resolution(),
+			[1024, 512]
+		);
 		assert!(decode(&png(8193, 1), &media).is_none());
 		assert!(decode(&vec![0; MAX_ENCODED + 1], &legacy(128)).is_none());
 		assert!(decode(b"not an image", &legacy(128)).is_none());
 		assert!(decode(&png(257, 1), &legacy(128)).is_none());
 		let bytes = png(256, 256);
-		assert_eq!(decode(&bytes, &legacy(128)).unwrap().size, [128, 128]);
+		assert_eq!(
+			decode(&bytes, &legacy(128)).unwrap().resolution(),
+			[128, 128]
+		);
 		let root = std::env::temp_dir().join(format!(
 			"serein-avatar-test-{}-{}",
 			std::process::id(),
@@ -3448,7 +3465,7 @@ mod tests {
 				.unwrap()
 				.unwrap()
 		});
-		assert_eq!(result.image.unwrap().size, [128, 128]);
+		assert_eq!(result.image.unwrap().resolution(), [128, 128]);
 		assert!(result.error.is_none());
 		// Fill the result channel, then cancel: shutdown must not wait on the renderer.
 		for _ in 0..32 {
@@ -3503,9 +3520,9 @@ mod tests {
             }
 		});
 		// Only this private test seam accepts HTTP; production constructs fixed HTTPS CDN URLs.
-		let client = reqwest::Client::builder()
+		let client = wreq::Client::builder()
 			.no_proxy()
-			.redirect(reqwest::redirect::Policy::none())
+			.redirect(wreq::redirect::Policy::none())
 			.timeout(Duration::from_secs(2))
 			.build()
 			.unwrap();

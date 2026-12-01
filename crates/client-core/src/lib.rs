@@ -4,6 +4,7 @@ pub mod archives;
 pub mod auth;
 pub mod captcha;
 pub mod channel_actions;
+pub mod emoji_frecency;
 pub mod fingerprint;
 pub mod forum;
 pub mod game_mentions;
@@ -31,6 +32,7 @@ pub mod reactions;
 pub mod read_state;
 mod replies;
 pub use replies::{HistoryNavigation, LinkResolution, ParkedReplies, Reply, ReplyDeletions};
+pub mod channel_list;
 pub mod group_actions;
 pub mod onboarding;
 pub mod resident;
@@ -42,6 +44,8 @@ pub mod server_audit_log;
 pub mod server_integrations;
 pub mod server_roles;
 pub mod server_settings;
+pub mod slowmode;
+pub mod thread_previews;
 mod thread_starter;
 mod threads;
 mod trail;
@@ -131,6 +135,12 @@ pub enum Command {
 		action: server_actions::Action,
 		request: u64,
 	},
+	/// One opt-in channel list settings write.
+	ChannelList {
+		request: u64,
+		write: Box<channel_list::Write>,
+		latest: channel_list::Latest,
+	},
 	UserAction {
 		action: user_actions::Action,
 		request: u64,
@@ -198,6 +208,13 @@ pub enum Command {
 		parent: Id,
 		request: u64,
 	},
+	/// The card under a thread's starter: its latest message, and its channel when unloaded.
+	ThreadPreview {
+		guild: Id,
+		thread: Id,
+		needs_channel: bool,
+		request: u64,
+	},
 	Gifs {
 		query: Option<String>,
 		request: u64,
@@ -206,6 +223,11 @@ pub enum Command {
 	GifFavorites {
 		request: u64,
 		change: Option<(model::Gif, bool)>,
+	},
+	/// Saves batched emoji uses to the account's frecency settings (unofficial).
+	EmojiFrecency {
+		request: u64,
+		uses: Vec<emoji_frecency::EmojiUse>,
 	},
 	MarkRead {
 		channel: Id,
@@ -294,6 +316,13 @@ pub enum Command {
 		content: String,
 		nonce: String,
 		reply: Option<Reply>,
+		captcha: Box<captcha::Retry>,
+	},
+	/// The user's solution for a challenged attachment send. It resumes the upload still
+	/// waiting on it, so staged files are never transferred twice; never automatic.
+	VerifiedUpload {
+		channel: Id,
+		nonce: String,
 		captcha: Box<captcha::Retry>,
 	},
 	Edit {
@@ -505,6 +534,7 @@ pub enum Event {
 	},
 	UserAction(user_actions::Event),
 	ServerAction(server_actions::Event),
+	ChannelList(channel_list::Event),
 	GroupAction(group_actions::Event),
 	Invite {
 		code: String,
@@ -528,6 +558,12 @@ pub enum Event {
 		request: u64,
 		result: Result<Message, auth::Failure>,
 	},
+	/// The latest message (and, for an unloaded thread, its channel) under a thread card.
+	ThreadPreview {
+		thread: Id,
+		request: u64,
+		result: Result<thread_previews::Loaded, auth::Failure>,
+	},
 	ForumSummaries {
 		request: u64,
 		results: Vec<(Id, Result<model::forum::Summary, auth::Failure>)>,
@@ -549,6 +585,12 @@ pub enum Event {
 	GifFavorites {
 		request: u64,
 		result: Result<Vec<model::Gif>, auth::Failure>,
+		/// The account's frequently used emoji, read with the favorites (unofficial).
+		frequent_emoji: emoji_frecency::Ranking,
+	},
+	EmojiFrecency {
+		request: u64,
+		result: Result<emoji_frecency::Ranking, auth::Failure>,
 	},
 	ReadState(read_state::Event),
 	NotificationPreferences(notifications::Event),
@@ -678,6 +720,9 @@ pub enum Event {
 		challenge: Box<captcha::Challenge>,
 	},
 	Failure(auth::Failure),
+	/// The service replaced this login's token in READY (unofficial). The application
+	/// continues, and saves the login, with the new one; the state itself keeps no token.
+	TokenRefreshed(std::sync::Arc<auth::SessionSecret>),
 	Disconnected,
 	Resumed,
 	Resync,
@@ -743,6 +788,7 @@ pub struct State {
 	pub folders_stale: bool,
 	pub user_actions: user_actions::Actions,
 	pub server_actions: server_actions::Actions,
+	pub channel_list: channel_list::ChannelList,
 	pub channel_actions: channel_actions::Actions,
 	pub server_settings: server_settings::Editor,
 	pub onboarding: onboarding::Onboarding,
@@ -758,9 +804,11 @@ pub struct State {
 	pub forum_visit: Option<forum::Visit>,
 	pub archived_thread: Option<Id>,
 	pub thread_starter: thread_starter::Starter,
+	pub thread_previews: thread_previews::Previews,
 	pub search: Option<search::SearchView>,
 	pub search_request: u64,
 	pub gifs: gifs::Gifs,
+	pub emoji_frecency: emoji_frecency::EmojiFrecency,
 	/// A pin changed in this channel; the pins view should be reloaded once.
 	pub pins_changed: Option<Id>,
 	pub message_actions: message_actions::MessageActions,
@@ -843,6 +891,8 @@ pub struct State {
 	/// The notice was dismissed for this burst; it returns only after the queue drains.
 	#[doc(hidden)]
 	pub send_throttle_seen: bool,
+	#[doc(hidden)]
+	pub slowmode_cooldowns: slowmode::Cooldowns,
 	/// Search results run oldest first, sorted by Discord rather than per page.
 	pub search_oldest: bool,
 	pub send_verification: verification::SendVerification,
@@ -987,6 +1037,7 @@ impl Default for State {
 			folders_stale: false,
 			user_actions: user_actions::Actions::default(),
 			server_actions: server_actions::Actions::default(),
+			channel_list: channel_list::ChannelList::default(),
 			channel_actions: channel_actions::Actions::default(),
 			server_settings: server_settings::Editor::default(),
 			onboarding: onboarding::Onboarding::default(),
@@ -1001,9 +1052,11 @@ impl Default for State {
 			forum_visit: None,
 			archived_thread: None,
 			thread_starter: Default::default(),
+			thread_previews: Default::default(),
 			search: None,
 			search_request: 0,
 			gifs: gifs::Gifs::default(),
+			emoji_frecency: emoji_frecency::EmojiFrecency::default(),
 			pins_changed: None,
 			message_actions: Default::default(),
 			polls: Default::default(),
@@ -1061,6 +1114,7 @@ impl Default for State {
 			pending: vec![],
 			send_throttled: false,
 			send_throttle_seen: false,
+			slowmode_cooldowns: Default::default(),
 			search_oldest: false,
 			send_verification: Default::default(),
 			reply: None,
@@ -1081,7 +1135,7 @@ impl Default for State {
 	}
 }
 /// Channels the conversation pane can present: text, voice, and forum containers.
-fn navigable(channel: &Channel) -> bool {
+pub fn navigable(channel: &Channel) -> bool {
 	channel.supports_text()
 		|| channel.kind == 2
 		|| (channel.guild.is_some() && matches!(channel.kind, 15 | 16))
@@ -1570,6 +1624,36 @@ impl State {
 			.filter(|current| current == &next_id)
 	}
 
+	pub(crate) fn apply_dm_recipient_added(&mut self, channel: Id, user: User) -> bool {
+		let Some(index) = self
+			.channel_index(channel)
+			.filter(|&index| self.channels[index].guild.is_none())
+		else {
+			return true;
+		};
+		let previous = self.channels[index].clone();
+		let c = &mut self.channels[index];
+		if let Some(old) = c.recipients.iter_mut().find(|u| u.id == user.id) {
+			*old = user;
+		} else if c.recipients.len() < 64 {
+			c.recipients.push(user);
+		} else {
+			self.fail(auth::Failure::Capacity);
+			return false;
+		}
+		self.navigation_index.bytes.set(None);
+		if self.navigation_bytes() + self.permissions.bytes() > model::account::MAX_BYTES {
+			self.channels[index] = previous;
+			self.navigation_index.bytes.set(None);
+			self.fail(auth::Failure::Capacity);
+			return false;
+		}
+		if self.selected == Some(channel) && self.members.is_some() {
+			let _ = self.request_members();
+		}
+		true
+	}
+
 	pub fn request_members(&mut self) -> Option<Command> {
 		let index = self.channel_index(self.selected?)?;
 		let channel_id = self.channels[index].id;
@@ -1933,6 +2017,13 @@ impl State {
 			self.status = "Sending is unavailable with the current connection or permissions";
 			return None;
 		}
+		if self
+			.slowmode_remaining(channel, std::time::Instant::now())
+			.is_some()
+		{
+			self.status = "Slowmode is on; wait before sending again";
+			return None;
+		}
 		if filenames.len() > MAX_ATTACHMENTS {
 			self.status = "Attach up to 10 files per message";
 			return None;
@@ -2249,6 +2340,16 @@ impl State {
 			});
 			return;
 		}
+		if let Command::ChannelList { request, write, .. } = command {
+			let _ = self.apply_channel_list(channel_list::Event::Written {
+				guild: write.guild,
+				request,
+				result: Err(auth::Failure::ProtocolAt(
+					"Channel list change was not queued; try again",
+				)),
+			});
+			return;
+		}
 		if let Command::UserAction {
 			action, request, ..
 		} = command
@@ -2281,6 +2382,13 @@ impl State {
 		} = command
 		{
 			self.apply_thread_starter(thread, request, Err(auth::Failure::Capacity));
+			return;
+		}
+		if let Command::ThreadPreview {
+			thread, request, ..
+		} = command
+		{
+			self.apply_thread_preview(thread, request, Err(auth::Failure::Capacity));
 			return;
 		}
 		if let Command::ForumSummaries { channels, request } = command {
@@ -2319,6 +2427,10 @@ impl State {
 		}
 		if let Command::GifFavorites { request, .. } = command {
 			self.apply_gif_favorites(request, Err(auth::Failure::Capacity));
+			return;
+		}
+		if let Command::EmojiFrecency { request, .. } = command {
+			self.apply_emoji_frecency(request, Err(auth::Failure::Capacity));
 			return;
 		}
 		if let Command::Edit {
@@ -2553,6 +2665,7 @@ impl State {
 		}
 		if let Command::Send { nonce, .. }
 		| Command::VerifiedSend { nonce, .. }
+		| Command::VerifiedUpload { nonce, .. }
 		| Command::Forward { nonce, .. } = command
 		{
 			self.apply(Envelope {
@@ -2917,6 +3030,14 @@ impl State {
 				self.apply_thread_starter(thread, request, result);
 				Ok(())
 			}
+			Event::ThreadPreview {
+				thread,
+				request,
+				result,
+			} => {
+				self.apply_thread_preview(thread, request, result);
+				Ok(())
+			}
 			Event::ForumSummaries { request, results } => {
 				self.apply_forum_summaries(request, results);
 				Ok(())
@@ -2990,8 +3111,19 @@ impl State {
 				self.apply_gifs(request, result);
 				Ok(())
 			}
-			Event::GifFavorites { request, result } => {
+			Event::GifFavorites {
+				request,
+				result,
+				frequent_emoji,
+			} => {
+				if result.is_ok() && self.gifs.sync_pending == Some(request) {
+					self.apply_emoji_ranking(frequent_emoji);
+				}
 				self.apply_gif_favorites(request, result);
+				Ok(())
+			}
+			Event::EmojiFrecency { request, result } => {
+				self.apply_emoji_frecency(request, result);
 				Ok(())
 			}
 			Event::ReadState(event) => self.apply_read_state(event),
@@ -3015,6 +3147,7 @@ impl State {
 				result
 			}
 			Event::ServerAction(event) => self.apply_server_action(event),
+			Event::ChannelList(event) => self.apply_channel_list(event),
 			Event::ChannelAction(event) => self.apply_channel_action(event),
 			Event::ServerSettings(event) => self.apply_server_settings(event),
 			Event::Onboarding(event) => self.apply_onboarding(event),
@@ -3168,6 +3301,13 @@ impl State {
 						Patch::Null => guild.icon = None,
 						Patch::Absent => {}
 					}
+					match patch.banner {
+						Patch::Value(banner) => {
+							guild.banner = valid_avatar_hash(&banner).then_some(banner)
+						}
+						Patch::Null => guild.banner = None,
+						Patch::Absent => {}
+					}
 					if self.navigation_bytes() + self.permissions.bytes()
 						> model::account::MAX_BYTES
 					{
@@ -3302,6 +3442,14 @@ impl State {
 					if let Patch::Value(count) = patch.message_count {
 						channel.message_count = Some(count);
 					}
+					match patch.user_limit {
+						Patch::Value(limit) => channel.user_limit = Some(limit),
+						Patch::Null => channel.user_limit = None,
+						Patch::Absent => {}
+					}
+					if let Patch::Value(seconds) = patch.slowmode {
+						channel.slowmode = seconds;
+					}
 					match patch.tags {
 						Patch::Value(tags) => channel.tags = Some(tags),
 						Patch::Null => channel.tags = None,
@@ -3332,35 +3480,14 @@ impl State {
 				Ok(())
 			}
 			Event::RecipientAdded { channel, user } => {
-				if let Some(index) = self
-					.channel_index(channel)
-					.filter(|&index| self.channels[index].guild.is_none())
-				{
-					let previous = self.channels[index].clone();
-					let c = &mut self.channels[index];
-					if let Some(old) = c.recipients.iter_mut().find(|u| u.id == user.id) {
-						*old = user;
-					} else if c.recipients.len() < 64 {
-						c.recipients.push(user);
-					} else {
-						self.fail(auth::Failure::Capacity);
-						return;
-					}
-					if self.navigation_bytes() + self.permissions.bytes()
-						> model::account::MAX_BYTES
-					{
-						self.channels[index] = previous;
-						self.navigation_index.bytes.set(None);
-						self.fail(auth::Failure::Capacity);
-						return;
-					}
-					if self.selected == Some(channel) && self.members.is_some() {
-						let _ = self.request_members();
-					}
+				self.observe_group_recipient(channel, user.id);
+				if !self.apply_dm_recipient_added(channel, user) {
+					return;
 				}
 				Ok(())
 			}
 			Event::RecipientRemoved { channel, user } => {
+				self.observe_group_recipient(channel, user);
 				if self.user.as_ref().is_some_and(|u| u.id == user) {
 					self.end_voice_channel(channel);
 					self.read_state.forget(channel);
@@ -3558,6 +3685,7 @@ impl State {
 				self.notification_preferences = notifications::Preferences::default();
 				self.cancel_user_action();
 				self.cancel_server_action();
+				self.cancel_channel_list();
 				self.cancel_channel_action();
 				self.cancel_server_settings();
 				self.cancel_onboarding();
@@ -3567,6 +3695,7 @@ impl State {
 				self.cancel_guild_creation();
 				self.user_actions.reset();
 				self.server_actions.reset();
+				self.channel_list.reset();
 				self.channel_actions.reset();
 				self.server_settings.reset();
 				self.reset_onboarding();
@@ -3738,6 +3867,8 @@ impl State {
 				Ok(())
 			}
 			Event::Message(mut m) => {
+				let channel = m.channel;
+				let category_unread_before = self.category_message_unread(channel);
 				if self.timeline.get(m.id).is_some_and(|old| {
 					old.edited_at
 						.is_none_or(|at| m.edited_at.is_some_and(|new| new >= at))
@@ -3777,7 +3908,7 @@ impl State {
 						.and_then(|old| old.reactions.clone());
 				}
 				self.confirm(&m);
-				if deletion.is_err() {
+				let result = if deletion.is_err() {
 					deletion
 				} else if self.selected == Some(m.channel)
                     && self.can_view(m.channel)
@@ -3789,7 +3920,11 @@ impl State {
 					self.timeline.insert(m, true, false)
 				} else {
 					Ok(())
+				};
+				if let Some(before) = category_unread_before {
+					self.refresh_category_activity(channel, before);
 				}
+				result
 			}
 			Event::Patch(mut p) => {
 				if !matches!(p.content, Patch::Absent)
@@ -3797,6 +3932,10 @@ impl State {
 						|old| !matches!(p.edited, Patch::Value(at) if old.edited_at.is_some_and(|old| at < old)),
 					) {
 					self.message_actions.observe_content(p.channel, p.id);
+				}
+				// A card's cache holds a copy, so an edit must make it read the reply again.
+				if !matches!(p.content, Patch::Absent) || !matches!(p.edited, Patch::Absent) {
+					self.thread_previews.mark_stale(p.channel, p.id);
 				}
 				if self.selected == Some(p.channel)
 					&& self.reactions.invalidated(p.id)
@@ -3820,6 +3959,8 @@ impl State {
 				self.parked_replies.forget_targets(channel, &[id]);
 				self.read_state.activity.delete(channel, id);
 				self.forget_pending_replies(channel, &[id]);
+				// A card must never keep showing a reply that no longer exists.
+				self.thread_previews.forget(channel, &[id]);
 				if let Some(channel) = self
 					.channels
 					.iter_mut()
@@ -3859,6 +4000,7 @@ impl State {
 			}
 			Event::DeleteBulk { channel, ids } => {
 				self.parked_replies.forget_targets(channel, &ids);
+				self.thread_previews.forget(channel, &ids);
 				if ids.len() <= 100 {
 					for id in &ids {
 						self.read_state.activity.delete(channel, *id);
@@ -3913,6 +4055,7 @@ impl State {
 							}
 							self.observe_notification(&m);
 							self.observe_last_message(m.channel, m.id);
+							self.start_slowmode(m.channel);
 						}
 						let accepted_reference = correlated && self.accepts_reply_source(&m);
 						if accepted_reference {
@@ -3994,6 +4137,7 @@ impl State {
 				self.failure_detail = Some(detail);
 				Ok(())
 			}
+			Event::TokenRefreshed(_) => Ok(()),
 			Event::Disconnected => {
 				self.release_message_challenge(
 					"Verification ended by disconnect; retry the message",
@@ -4002,6 +4146,7 @@ impl State {
 				self.cancel_message_actions();
 				self.cancel_user_action();
 				self.cancel_server_action();
+				self.cancel_channel_list();
 				self.cancel_channel_action();
 				self.cancel_server_settings();
 				self.cancel_onboarding();
@@ -4034,6 +4179,7 @@ impl State {
 				self.cancel_message_actions();
 				self.cancel_user_action();
 				self.cancel_server_action();
+				self.cancel_channel_list();
 				self.cancel_channel_action();
 				self.cancel_server_settings();
 				self.cancel_onboarding();
@@ -4154,6 +4300,7 @@ impl State {
 				&& !self.can_open_integration_settings(guild)
 				&& !self.can_retain_channel_integrations(guild)
 				&& !self.can_open_audit_log_settings(guild)
+				&& !self.can_moderate_guild(guild)
 			{
 				self.server_admin.reset();
 			} else {
@@ -4261,6 +4408,7 @@ impl State {
 			}
 			self.cancel_user_action();
 			self.cancel_server_action();
+			self.cancel_channel_list();
 			self.cancel_channel_action();
 			self.cancel_server_settings();
 			self.cancel_onboarding();
@@ -4489,6 +4637,9 @@ impl Event {
 					result.as_ref().map_or(0, model::archives::Page::bytes)
 				}
 				Self::ThreadStarter { result, .. } => result.as_ref().map_or(0, Message::bytes),
+				Self::ThreadPreview { result, .. } => {
+					result.as_ref().map_or(0, thread_previews::Loaded::bytes)
+				}
 				Self::ForumSummaries { results, .. } => {
 					results.capacity()
 						* size_of::<(Id, Result<model::forum::Summary, auth::Failure>)>()
@@ -4511,15 +4662,22 @@ impl Event {
 					result: Ok(page), ..
 				} => page.bytes(),
 				Self::GifFavorites {
-					result: Ok(favorites),
+					result,
+					frequent_emoji,
 					..
 				} => {
-					favorites.capacity() * size_of::<model::Gif>()
-						+ favorites
-							.iter()
-							.map(|gif| gif.bytes() - size_of::<model::Gif>())
-							.sum::<usize>()
+					result.as_ref().map_or(0, |favorites| {
+						favorites.capacity() * size_of::<model::Gif>()
+							+ favorites
+								.iter()
+								.map(|gif| gif.bytes() - size_of::<model::Gif>())
+								.sum::<usize>()
+					}) + frequent_emoji.bytes()
 				}
+				Self::EmojiFrecency {
+					result: Ok(ranking),
+					..
+				} => ranking.bytes(),
 				Self::ReadState(read_state::Event::Snapshot { entries, .. }) => entries
 					.as_ref()
 					.map_or(0, |e| e.capacity() * size_of::<(Id, Option<Id>, u32)>()),
@@ -4553,7 +4711,7 @@ impl Event {
 				Self::GuildStickers { stickers, .. } => sticker_bytes(stickers),
 				Self::StickerPacks(result) => result.as_ref().map_or(0, stickers::pack_bytes),
 				Self::Sticker { result, .. } => result.as_ref().map_or(0, Sticker::heap_bytes),
-				Self::GuildChanged(patch) => [&patch.name, &patch.icon]
+				Self::GuildChanged(patch) => [&patch.name, &patch.icon, &patch.banner]
 					.into_iter()
 					.map(|value| match value {
 						Patch::Value(value) => value.capacity(),
@@ -4711,6 +4869,8 @@ mod tests {
 	fn rate_limited_sends_stay_pending_and_raise_the_slow_down_notice() {
 		let mut state = State {
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -4794,6 +4954,8 @@ mod tests {
 	fn rejected_sends_do_not_invalidate_a_healthy_conversation() {
 		let mut state = State {
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -4848,6 +5010,8 @@ mod tests {
 	fn attachment_sends_from_an_older_window_keep_caption_and_reply() {
 		let mut state = State {
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -4976,6 +5140,8 @@ mod tests {
 	fn attachment_only_sends_are_bounded_and_keep_existing_confirmation() {
 		let mut state = State {
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -5100,6 +5266,7 @@ mod tests {
 				user: Some(message(1).author),
 				guilds: (1..=2)
 					.map(|id| Guild {
+						banner: None,
 						default_message_notifications: None,
 						stickers: None,
 						id: Id(id),
@@ -5111,6 +5278,8 @@ mod tests {
 				channels: [(10, 1, 0), (11, 1, 0), (12, 1, 2), (20, 2, 0), (30, 0, 1)]
 					.into_iter()
 					.map(|(id, guild, kind)| Channel {
+						user_limit: None,
+						slowmode: 0,
 						id: Id(id),
 						guild: (guild != 0).then_some(Id(guild)),
 						kind,
@@ -5290,6 +5459,7 @@ mod tests {
 		}
 		{
 			let guild = |id| Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				id: Id(id),
@@ -5325,6 +5495,8 @@ mod tests {
 		}
 		{
 			let channel = Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(1),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -5342,6 +5514,7 @@ mod tests {
 				user: Some(message(1).author),
 				channels: vec![channel.clone()],
 				guilds: vec![Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(10),
@@ -5374,6 +5547,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					user_limit: Patch::Absent,
+					slowmode: Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
 					name: Patch::Value("Renamed".into()),
@@ -5485,6 +5660,8 @@ mod tests {
 		let mut state = State {
 			selected: Some(channel),
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -5718,6 +5895,7 @@ mod tests {
 			};
 			let mut state = State {
 				guilds: vec![Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(2),
@@ -5787,6 +5965,7 @@ mod tests {
 			let mut state = State::default();
 			let mut guilds: Vec<_> = (1..=700)
 				.map(|id| Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(id),
@@ -5809,6 +5988,7 @@ mod tests {
 				Event::Ready {
 					permissions: model::permissions::Snapshot::default(),
 					user: User {
+						username: None,
 						primary_guild: None,
 						cosmetics: None,
 						id: Id(1),
@@ -5831,6 +6011,7 @@ mod tests {
 	fn guild_identity_patches_preserve_omitted_fields_and_change_icon_keys() {
 		let mut state = State {
 			guilds: vec![Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				emojis: None,
@@ -5844,6 +6025,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("Renamed".into()),
@@ -5855,6 +6037,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Absent,
@@ -5866,6 +6049,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Absent,
@@ -5876,6 +6060,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("x".repeat(1024)),
@@ -5887,6 +6072,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(3),
 				name: Patch::Value("Unknown".into()),
@@ -5897,6 +6083,7 @@ mod tests {
 		state.apply(Envelope {
 			generation: state.generation + 1,
 			event: Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("Late event".into()),
@@ -5912,6 +6099,7 @@ mod tests {
 			let mut state = State {
 				user: Some(message(1).author),
 				guilds: vec![Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(1),
@@ -5922,6 +6110,8 @@ mod tests {
 				..State::default()
 			};
 			let channel = Channel {
+				user_limit: None,
+				slowmode: 0,
 				last_message: None,
 				id: Id(2),
 				guild: Some(Id(1)),
@@ -5941,6 +6131,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					user_limit: Patch::Absent,
+					slowmode: Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -5961,6 +6153,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					user_limit: Patch::Absent,
+					slowmode: Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -5981,6 +6175,8 @@ mod tests {
 				apply(
 					&mut state,
 					Event::ChannelCreated(Channel {
+						user_limit: None,
+						slowmode: 0,
 						last_message: None,
 						id: Id(id as u64),
 						guild: None,
@@ -6006,6 +6202,8 @@ mod tests {
 				auth: auth::AuthState::Authenticated,
 				selected: Some(Id(1)),
 				channels: vec![Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -6153,6 +6351,7 @@ mod tests {
 			id: Id(id),
 			channel: Id(1),
 			author: User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(2),
@@ -6172,6 +6371,7 @@ mod tests {
 			reply_deleted: false,
 			interaction: None,
 			forwarded: false,
+			forward_origin: None,
 			unsupported: false,
 			components: vec![],
 			application_id: None,
@@ -6197,6 +6397,8 @@ mod tests {
 			gateway_connected: true,
 			auth: auth::AuthState::Authenticated,
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -6231,6 +6433,7 @@ mod tests {
 			Event::RecipientAdded {
 				channel: Id(1),
 				user: User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: Id(3),
@@ -6337,6 +6540,8 @@ mod tests {
 	#[test]
 	fn voice_navigation_survives_ready_but_revocation_ends_the_call_before_restoration() {
 		let channel = Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,
@@ -6351,6 +6556,7 @@ mod tests {
 			message_count: None,
 		};
 		let guild = Guild {
+			banner: None,
 			default_message_notifications: None,
 			stickers: None,
 			id: Id(10),
@@ -6430,6 +6636,8 @@ mod tests {
 	fn ready_replacement_and_removed_reload_cannot_restore_unavailable_history() {
 		{
 			let channel = |kind| Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -6444,6 +6652,7 @@ mod tests {
 				message_count: None,
 			};
 			let user = || User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(2),
@@ -6575,6 +6784,7 @@ mod tests {
 				Event::Ready {
 					permissions: model::permissions::Snapshot::default(),
 					user: User {
+						username: None,
 						primary_guild: None,
 						cosmetics: None,
 						id: Id(2),
@@ -6586,6 +6796,8 @@ mod tests {
 					},
 					guilds: vec![],
 					channels: vec![Channel {
+						user_limit: None,
+						slowmode: 0,
 						last_message: None,
 						id: Id(1),
 						guild: None,

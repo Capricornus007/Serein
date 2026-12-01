@@ -166,7 +166,7 @@ fn form(
 			} => {
 				let label = design::label(ui, label);
 				let selected = values.entry(id.clone()).or_insert_with(|| value.clone());
-				egui::ComboBox::from_id_salt(id)
+				crate::design::Select::from_id_salt(id)
 					.width(ui.available_width())
 					.selected_text(selected.as_str())
 					.show_ui(ui, |ui| {
@@ -233,6 +233,10 @@ fn preview_card(
 			name: presence.name.clone(),
 			details: presence.details.clone(),
 			state: presence.state.clone(),
+			large_text: presence
+				.large_image
+				.as_ref()
+				.and_then(|image| image.text.clone()),
 			image: image(&presence.large_image)
 				.or_else(|| application.map(model::ActivityImage::Application)),
 			small_image: image(&presence.small_image),

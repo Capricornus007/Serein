@@ -17,6 +17,12 @@ const CARD_TAGS: usize = 3;
 const PREVIEW: f32 = 72.0;
 /// Narrowest gallery tile before a row drops a column.
 const GALLERY_TILE: f32 = 300.0;
+/// Space between post cards and between gallery tiles.
+const POST_GAP: f32 = 12.0;
+/// A list [`card`] without tags: title, latest message and stats in its frame.
+const POST_CARD_HEIGHT: f32 = 123.0;
+/// A gallery [`tile`] below its art: the reserved tag row, title, latest message and stats.
+const POST_TILE_TEXT_HEIGHT: f32 = 149.0;
 
 fn sort_label(sort: Sort) -> String {
 	crate::i18n::translate_if_key(match sort {
@@ -70,6 +76,8 @@ pub(crate) fn body_id() -> egui::Id {
 pub struct Staged<'a> {
 	pub files: &'a [(String, u64)],
 	pub textures: &'a [Option<egui::TextureHandle>],
+	pub spoilers: &'a [bool],
+	pub toggle_spoiler: &'a mut Option<usize>,
 	/// Set to ask the desktop shell for the native file chooser.
 	pub choose: &'a mut bool,
 	/// Set to the index of a card the user removed.
@@ -169,8 +177,11 @@ impl ForumUi {
 						};
 						let filtered = !query.is_empty() || !tags.is_empty();
 						let mut posts: Vec<&Channel> = state.forum_posts(forum);
+						let unlisted = posts.is_empty();
 						if self.sort == Sort::Created {
-							posts.sort_by_key(|post| std::cmp::Reverse(post.id));
+							posts.sort_by_key(|post| {
+								(!state.post_pinned(post.id), std::cmp::Reverse(post.id))
+							});
 						}
 						let active: Vec<_> =
 							posts.into_iter().filter(|post| matches(post)).collect();
@@ -184,6 +195,9 @@ impl ForumUi {
 							.unwrap_or_default();
 						let now = time::OffsetDateTime::now_utc();
 						let loading = state.posts.parent == Some(forum) && state.posts.loading;
+						// A first page shows placeholder cards; a later one only the footer line.
+						let placeholder = loading && unlisted && archived.is_empty();
+						let archive_loading = archive.is_some_and(|view| view.loading);
 						if active.is_empty() && archived.is_empty() && !loading {
 							ui.add_space(24.0);
 							ui.vertical_centered(|ui| {
@@ -217,6 +231,14 @@ impl ForumUi {
 							.into_iter()
 							.filter(|post| !archived.iter().any(|row| row.id == post.id))
 							.collect();
+						if placeholder {
+							posts_placeholder(
+								ui,
+								"forum-posts-footer-loading-posts",
+								self.layout,
+								None,
+							);
+						}
 						let responses =
 							posts_view(ui, state, images, (&active, false), self.layout, now);
 						for (post, response) in active.iter().zip(responses) {
@@ -240,7 +262,18 @@ impl ForumUi {
 								open = Some(Open::Active(post.id));
 							}
 						}
-						posts_request = posts_footer(ui, state, forum);
+						if !placeholder {
+							posts_request = posts_footer(ui, state, forum);
+						}
+						// An archive request clears its page, so a loading archive lists nothing.
+						if archive_loading {
+							posts_placeholder(
+								ui,
+								"forum-archive-footer-loading-archived-posts",
+								self.layout,
+								Some(2),
+							);
+						}
 						let responses =
 							posts_view(ui, state, images, (&archived, true), self.layout, now);
 						for (post, response) in archived.iter().zip(responses) {
@@ -313,6 +346,12 @@ impl ForumUi {
 									crate::i18n::translate("forum-toolbar-new-post"),
 									14.0,
 								)
+								.family(design::ink_family(
+									ui,
+									design::Weight::Medium,
+									colors.accent_text,
+									colors.accent,
+								))
 								.color(colors.accent_text),
 							)
 							.fill(colors.accent)
@@ -665,12 +704,18 @@ impl ForumUi {
 								}
 								let body_selection =
 									crate::text_menu::selection_for_menu(ui.ctx(), body_id());
+								let char_limit =
+									MAX_CONTENT + model::message_options::PREFIX_ALLOWANCE;
+								crate::composer_text::paste_link_on_selection(
+									ui.ctx(),
+									body_id(),
+									&draft.body,
+									char_limit,
+								);
 								let mut body = ui.add(
 									egui::TextEdit::multiline(&mut draft.body)
 										.id(body_id())
-										.char_limit(
-											MAX_CONTENT + model::message_options::PREFIX_ALLOWANCE,
-										)
+										.char_limit(char_limit)
 										.frame(egui::Frame::NONE)
 										.hint_text(
 											RichText::new(crate::i18n::translate(
@@ -753,6 +798,12 @@ impl ForumUi {
 												crate::i18n::translate("forum-composer-post"),
 												14.0,
 											)
+											.family(design::ink_family(
+												ui,
+												design::Weight::Medium,
+												colors.accent_text,
+												colors.accent,
+											))
 											.color(colors.accent_text),
 										)
 										.fill(colors.accent)
@@ -851,7 +902,15 @@ fn media_box(
 		badge.center(),
 		egui::Align2::CENTER_CENTER,
 		&count,
-		egui::FontId::new(12.0, design::semibold_family(ui.ctx())),
+		egui::FontId::new(
+			12.0,
+			design::ink_family(
+				ui,
+				design::Weight::Semibold,
+				colors.accent_text,
+				colors.accent,
+			),
+		),
 		colors.accent_text,
 	);
 	response.widget_info(|| {
@@ -898,6 +957,22 @@ fn media_box(
 								tile.right_top() + egui::vec2(-26.0, 4.0),
 								egui::Vec2::splat(22.0),
 							);
+							let spoiler = staged.spoilers.get(index).copied().unwrap_or_default();
+							let toggle = remove.translate(egui::vec2(-24.0, 0.0));
+							let mut toggle_ui = ui.new_child(
+								egui::UiBuilder::new()
+									.id_salt(("spoiler", index))
+									.max_rect(toggle),
+							);
+							if staged.busy {
+								toggle_ui.disable();
+							}
+							let toggle_response =
+								crate::attachments::spoiler_toggle(&mut toggle_ui, 22.0, spoiler);
+							tray_focused |= toggle_response.has_focus();
+							if toggle_response.clicked() {
+								*staged.toggle_spoiler = Some(index);
+							}
 							let button = ui.interact(
 								remove,
 								tray_id.with(("remove", index)),
@@ -1013,9 +1088,13 @@ fn add_tile(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
 /// One chosen file: its image, or its file-type icon.
 fn media_tile(ui: &egui::Ui, rect: egui::Rect, staged: &Staged<'_>, index: usize) {
 	let colors = design::palette(ui);
+	if staged.spoilers.get(index).copied().unwrap_or_default() {
+		crate::attachments::spoiler_cover(ui, rect);
+		return;
+	}
 	match staged.textures.get(index).and_then(Option::as_ref) {
 		Some(texture) => {
-			crate::emoji_picker::paint_cover(ui, rect, (texture.id(), texture.size()), 10);
+			crate::emoji_picker::paint_cover(ui, rect, (texture.id(), texture.resolution()), 10);
 		}
 		None => {
 			ui.painter().rect(
@@ -1189,7 +1268,11 @@ fn post_tags(
 fn action_width(ui: &egui::Ui, label: &str, height: f32, icons: usize) -> f32 {
 	let text = ui
 		.painter()
-		.layout_no_wrap(label.to_owned(), tag_font(ui, height), egui::Color32::WHITE)
+		.layout_no_wrap(
+			label.to_owned(),
+			tag_font(ui, height, false),
+			egui::Color32::WHITE,
+		)
 		.size()
 		.x;
 	(height * 0.45).round() * 2.0 + text + icons as f32 * ((height * 0.5).round() + 6.0)
@@ -1256,7 +1339,7 @@ fn action_pill(
 		icons::paint(painter, icon, icon_rect(x), text);
 		x += icon_size + 6.0;
 	}
-	let galley = painter.layout_no_wrap(label, tag_font(ui, height), text);
+	let galley = painter.layout_no_wrap(label, tag_font(ui, height, false), text);
 	let width = galley.size().x;
 	painter.galley(
 		egui::pos2(x, rect.center().y - galley.size().y / 2.0),
@@ -1274,7 +1357,15 @@ fn count_badge(ui: &mut egui::Ui, count: usize) {
 	let colors = design::palette(ui);
 	let galley = ui.painter().layout_no_wrap(
 		count.to_string(),
-		egui::FontId::new(12.0, design::semibold_family(ui.ctx())),
+		egui::FontId::new(
+			12.0,
+			design::ink_family(
+				ui,
+				design::Weight::Semibold,
+				colors.accent_text,
+				colors.accent,
+			),
+		),
 		colors.accent_text,
 	);
 	let (rect, _) = ui.allocate_exact_size(
@@ -1289,11 +1380,21 @@ fn count_badge(ui: &mut egui::Ui, count: usize) {
 	);
 }
 
-fn tag_font(ui: &egui::Ui, height: f32) -> egui::FontId {
-	egui::FontId::new(
-		if height < TAG_HEIGHT { 12.0 } else { 14.0 },
-		design::semibold_family(ui.ctx()),
-	)
+/// The tag text at `height`; an accent-filled tag sets its ink against the theme, see
+/// `design::ink_family`.
+fn tag_font(ui: &egui::Ui, height: f32, on_accent: bool) -> egui::FontId {
+	let colors = design::palette(ui);
+	let family = if on_accent {
+		design::ink_family(
+			ui,
+			design::Weight::Semibold,
+			colors.accent_text,
+			colors.accent,
+		)
+	} else {
+		design::semibold_family(ui.ctx())
+	};
+	egui::FontId::new(if height < TAG_HEIGHT { 12.0 } else { 14.0 }, family)
 }
 
 /// Does this emoji have artwork to paint: a custom emoji, or a Unicode one in the atlas?
@@ -1321,7 +1422,11 @@ pub(crate) fn paint_emoji(
 pub(crate) fn pill_width(ui: &egui::Ui, tag: &Tag, height: f32) -> f32 {
 	let text = ui
 		.painter()
-		.layout_no_wrap(tag.name.clone(), tag_font(ui, height), egui::Color32::WHITE)
+		.layout_no_wrap(
+			tag.name.clone(),
+			tag_font(ui, height, false),
+			egui::Color32::WHITE,
+		)
 		.size()
 		.x;
 	let emoji = if has_emoji(ui.ctx(), tag.emoji_id, tag.emoji_name.as_deref()) {
@@ -1396,9 +1501,9 @@ pub(crate) fn tag_pill(
 		);
 		x += size + 6.0;
 	}
-	let galley = ui
-		.painter()
-		.layout_no_wrap(tag.name.clone(), tag_font(ui, height), text);
+	let galley =
+		ui.painter()
+			.layout_no_wrap(tag.name.clone(), tag_font(ui, height, selected), text);
 	ui.painter().galley(
 		egui::pos2(x, rect.center().y - galley.size().y / 2.0),
 		galley,
@@ -1811,14 +1916,11 @@ fn posts_view(
 			.map(|post| card(ui, state, images, post, flags(post), now))
 			.collect(),
 		Layout::Gallery => {
-			const GAP: f32 = 12.0;
-			let width = ui.available_width();
-			let columns = ((width + GAP) / (GALLERY_TILE + GAP)).floor().max(1.0) as usize;
-			let tile_width = ((width - GAP * (columns - 1) as f32) / columns as f32).floor();
+			let (columns, tile_width) = gallery_grid(ui.available_width());
 			let mut responses = Vec::with_capacity(posts.len());
 			for row in posts.chunks(columns) {
 				ui.horizontal_top(|ui| {
-					ui.spacing_mut().item_spacing.x = GAP;
+					ui.spacing_mut().item_spacing.x = POST_GAP;
 					for post in row {
 						responses.push(tile(
 							ui,
@@ -1832,6 +1934,114 @@ fn posts_view(
 				});
 			}
 			responses
+		}
+	}
+}
+
+/// Gallery columns for `width`, and the width of each tile.
+fn gallery_grid(width: f32) -> (usize, f32) {
+	let columns = ((width + POST_GAP) / (GALLERY_TILE + POST_GAP))
+		.floor()
+		.max(1.0) as usize;
+	let tile_width = ((width - POST_GAP * (columns - 1) as f32) / columns as f32).floor();
+	(columns, tile_width)
+}
+
+/// Bars for a post's title, latest message and stats, stacked from `origin`.
+fn post_text_bars(
+	painter: &egui::Painter,
+	fill: egui::Color32,
+	origin: egui::Pos2,
+	width: f32,
+	seed: usize,
+) {
+	let mut top = origin.y;
+	for (line, (height, share)) in [(14.0, 0.6), (12.0, 0.85), (12.0, 0.4)]
+		.into_iter()
+		.enumerate()
+	{
+		crate::skeleton::bar(
+			painter,
+			fill,
+			egui::pos2(origin.x, top),
+			egui::vec2(
+				width * share * crate::skeleton::width_factor(seed + line),
+				height,
+			),
+		);
+		top += height + 10.0;
+	}
+}
+
+/// Placeholder post cards, or gallery tiles, shaped like [`card`] and [`tile`] without their
+/// optional tags, reaction and starter image. `rows` of them, or as many as fit the view.
+/// `key` names the translated label.
+fn posts_placeholder(ui: &mut egui::Ui, key: &str, layout: Layout, rows: Option<usize>) {
+	let label = crate::i18n::translate(key);
+	let fit = |ui: &egui::Ui, pitch: f32| {
+		rows.unwrap_or_else(|| {
+			// Scroll contents have unbounded height; fill only what is in view.
+			let room = ui.clip_rect().bottom() - ui.cursor().top();
+			crate::skeleton::fitting_count(room, pitch, POST_GAP)
+		})
+	};
+	match layout {
+		Layout::List => {
+			let count = fit(ui, POST_CARD_HEIGHT + POST_GAP);
+			crate::skeleton::cards(
+				ui,
+				&label,
+				crate::skeleton::Card {
+					height: POST_CARD_HEIGHT,
+					avatar: 0.0,
+					gap: POST_GAP,
+					lines: 3,
+				},
+				count,
+			);
+		}
+		Layout::Gallery => {
+			let width = ui.available_width();
+			let (columns, tile_width) = gallery_grid(width);
+			let art = ((tile_width - 18.0) * 0.6).round();
+			let tile_height = art + POST_TILE_TEXT_HEIGHT;
+			let count = columns * fit(ui, tile_height + POST_GAP);
+			let size = egui::vec2(
+				width,
+				count.div_ceil(columns) as f32 * (tile_height + POST_GAP) - POST_GAP,
+			);
+			crate::skeleton::custom(ui, &label, size, |painter, rect, fill| {
+				for index in 0..count {
+					let (row, column) = (index / columns, index % columns);
+					let frame = egui::Rect::from_min_size(
+						rect.min
+							+ egui::vec2(
+								column as f32 * (tile_width + POST_GAP),
+								row as f32 * (tile_height + POST_GAP),
+							),
+						egui::vec2(tile_width, tile_height),
+					);
+					crate::skeleton::outline(painter, fill, frame, 8.0);
+					let inner = frame.shrink(9.0);
+					// Every tile leads with its art area, a stand-in when the post has no image.
+					crate::skeleton::block(
+						painter,
+						fill,
+						egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), art)),
+						8.0,
+					);
+					post_text_bars(
+						painter,
+						fill,
+						egui::pos2(
+							inner.left() + 6.0,
+							inner.top() + art + 8.0 + CARD_TAG_HEIGHT + 6.0,
+						),
+						inner.width() - 12.0,
+						index,
+					);
+				}
+			});
 		}
 	}
 }
@@ -1913,15 +2123,8 @@ fn archive_footer(
 				);
 			}
 		}
-		Some(view) if view.loading => {
-			ui.label(
-				RichText::new(crate::i18n::translate(
-					"forum-archive-footer-loading-archived-posts",
-				))
-				.size(13.0)
-				.color(colors.muted),
-			);
-		}
+		// Placeholder cards above stand in for the archive page while it loads.
+		Some(view) if view.loading => {}
 		Some(view) => {
 			if let Some(error) = view.error {
 				ui.label(RichText::new(error).size(13.0).color(colors.danger));
@@ -1996,11 +2199,14 @@ mod tests {
 		choose: bool,
 		remove: Option<usize>,
 		clear: bool,
+		toggle_spoiler: Option<usize>,
 	}
 	fn staged(scratch: &mut Scratch) -> Staged<'_> {
 		Staged {
 			files: &[],
 			textures: &[],
+			spoilers: &[],
+			toggle_spoiler: &mut scratch.toggle_spoiler,
 			choose: &mut scratch.choose,
 			remove: &mut scratch.remove,
 			clear: &mut scratch.clear,
@@ -2054,6 +2260,8 @@ mod tests {
 					let mut staged = Staged {
 						files: &files,
 						textures: &textures,
+						spoilers: &[],
+						toggle_spoiler: &mut scratch.toggle_spoiler,
 						choose: &mut scratch.choose,
 						remove: &mut scratch.remove,
 						clear: &mut scratch.clear,
@@ -2209,6 +2417,8 @@ mod tests {
 				Id(26),
 				*request,
 				Ok(Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(1_548_000_000_000_000_000),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -2313,6 +2523,8 @@ mod tests {
 				request,
 				Ok(model::forum::Page {
 					threads: vec![Channel {
+						user_limit: None,
+						slowmode: 0,
 						id: Id(1_549_000_000_000_000_000),
 						guild: Some(Id(10)),
 						parent_id: Some(Id(26)),
@@ -2328,6 +2540,7 @@ mod tests {
 					}],
 					more: false,
 					previews: Vec::new(),
+					pinned: Vec::new(),
 				}),
 			);
 			forum.query.clear();

@@ -60,6 +60,9 @@ pub(super) struct Calls {
 	departing_guild: Option<Id>,
 	departing_session: Option<Secret>,
 	pub(super) departure_deadline: Option<Instant>,
+	/// An expired departure a later join replaced, kept until Discord shows that join, so a
+	/// late acknowledgement ends the old call and never the new one.
+	superseded: Option<(Id, u64, Option<Id>)>,
 	stream: Option<StreamAttempt>,
 	watch: Option<WatchAttempt>,
 	// Optional metadata, retained until READY_SUPPLEMENTAL or reset within the roster budget.
@@ -73,6 +76,7 @@ impl Calls {
 		self.departing = None;
 		self.departing_session = None;
 		self.departure_deadline = None;
+		self.superseded = None;
 		self.users.clear();
 	}
 	/// A fresh READY: Discord dropped every voice state bound to the previous session.
@@ -90,6 +94,7 @@ impl Calls {
 		self.departing = None;
 		self.departing_session = None;
 		self.departure_deadline = None;
+		self.superseded = None;
 		self.stream = None;
 		self.watch = None;
 		self.users.clear();
@@ -117,7 +122,7 @@ impl Calls {
 			Event::Voice(voice::Event::Failed {
 				channel,
 				request,
-				message: "Discord did not acknowledge hangup; reconnect before calling again",
+				message: "Discord did not acknowledge hangup",
 			})
 		})
 	}
@@ -174,7 +179,9 @@ impl Calls {
 			clients: model::ClientPlatforms::default(),
 		})
 	}
-	pub(super) fn snapshot(&self, guild: &mut GuildDto, partial: bool) -> Result<Event, Failure> {
+	/// Passive roster for one guild. Rows past the count or byte bound are dropped rather than
+	/// failing sign-in; the roster is display-only and refreshes on reconnect.
+	pub(super) fn snapshot(&self, guild: &mut GuildDto, partial: bool) -> Event {
 		let members = self.members(std::mem::take(&mut guild.members));
 		let mut participants = Vec::new();
 		let mut bytes = 0;
@@ -187,9 +194,7 @@ impl Calls {
 				continue;
 			}
 			if participants.len() == voice::MAX_ROSTER {
-				return Err(Failure::CapacityAt(
-					"Voice roster participant limit exceeded",
-				));
+				break;
 			}
 			let participant = participant(&state);
 			let member = state
@@ -202,17 +207,17 @@ impl Calls {
 				participant,
 				member,
 			};
-			bytes += entry.bytes();
-			if bytes > voice::MAX_ROSTER_BYTES {
-				return Err(Failure::CapacityAt("Voice roster byte limit exceeded"));
+			if bytes + entry.bytes() > voice::MAX_ROSTER_BYTES {
+				continue;
 			}
+			bytes += entry.bytes();
 			participants.push(entry);
 		}
-		Ok(Event::Voice(voice::Event::Snapshot {
+		Event::Voice(voice::Event::Snapshot {
 			partial,
 			guild: Some(guild.id),
 			participants,
-		}))
+		})
 	}
 	pub(super) fn passive(
 		&mut self,
@@ -310,11 +315,17 @@ impl Calls {
 				// A join for a channel this account is already in changes nothing on Discord's
 				// side and returns no voice credentials, so a rejoin leaves first and comes back
 				// through this branch only once the departure is confirmed.
+				// A departure Discord never acknowledged stops blocking once it expires, or
+				// every later join would fail until the gateway reconnects.
 				if self.active.is_some_and(|(active, _)| active != channel)
-					|| self.departing.is_some()
+					|| (self.departing.is_some() && self.departure_deadline.is_some())
 				{
 					return Err(Failure::Protocol);
 				}
+				if let Some((channel, request)) = self.departing.take() {
+					self.superseded = Some((channel, request, self.departing_guild));
+				}
+				self.departing_session = None;
 				self.active = Some((channel, request));
 				self.stream = None;
 				self.watch = None;
@@ -713,6 +724,24 @@ impl Calls {
 		let Ok(key) = decode::<stream::Key>(data) else {
 			return Ok(());
 		};
+		// A stream in this call names its owner even when this device neither streams nor
+		// watches it; private calls give no `self_stream` on their participants. A creation
+		// needs the joined call, while a deletion also clears the retained membership of a
+		// call this device already left.
+		if let Some((guild, channel, user)) = key.target()
+			&& guild.is_none()
+			&& self.allowed.get(&channel) == Some(&None)
+			&& match kind {
+				"STREAM_CREATE" => self.active.is_some_and(|(active, _)| active == channel),
+				"STREAM_DELETE" => true,
+				_ => false,
+			} {
+			emit(Event::Voice(voice::Event::ParticipantStream {
+				channel,
+				user,
+				streaming: kind == "STREAM_CREATE",
+			}))?;
+		}
 		if let Some(watch) = &self.watch
 			&& (self.active != Some((watch.channel, watch.request))
 				|| self.allowed.get(&watch.channel) != Some(&self.active_guild))
@@ -847,6 +876,15 @@ impl Calls {
 	) -> Result<(), Failure> {
 		let session = state.session_id.take().map(Zeroizing::new);
 		let own = owner == Some(state.user_id);
+		if own
+			&& state.channel_id.is_none()
+			&& let Some((channel, request, _)) = self
+				.superseded
+				.filter(|(_, _, guild)| *guild == state.guild_id)
+		{
+			self.superseded = None;
+			return emit(Event::Voice(voice::Event::Departed { channel, request }));
+		}
 		if own && self.departing.is_some() {
 			let departure_session = session
 				.as_ref()
@@ -870,17 +908,66 @@ impl Calls {
 				return Ok(());
 			}
 		}
+		// Discord can move this device's confirmed session into a voice channel the account
+		// cannot view. Such a channel is absent until the unobfuscated CHANNEL_UPDATE that being
+		// connected triggers (documented for bots; the order is unverified), so the same session
+		// in the same server admits it here instead of reading the move as another client.
+		if own
+			&& self.session_confirmed
+			&& self.active_guild.is_some()
+			&& self.active_guild == state.guild_id
+			&& let Some(channel) = state.channel_id
+			&& !self.allowed.contains_key(&channel)
+			&& self.allowed.len() < client_core::MAX_NAV
+			&& session.as_ref().is_some_and(|session| {
+				self.active_session
+					.as_ref()
+					.is_some_and(|active| active.expose() == session.as_str())
+			}) {
+			self.allowed.insert(channel, state.guild_id);
+		}
 		let allowed = state
 			.channel_id
 			.is_none_or(|channel| self.allowed.get(&channel) == Some(&state.guild_id));
 		if !allowed && !own {
 			return Ok(());
 		}
-		let matches_active = allowed
+		let mut matches_active = allowed
 			&& self
 				.active
 				.is_some_and(|(channel, _)| state.channel_id == Some(channel))
 			&& self.active_guild == state.guild_id;
+		// Someone moved this device's own confirmed session to another voice channel of the
+		// server (unverified: the moved voice state keeps its session ID). The call follows it;
+		// a different session there is still another client taking the call over.
+		if own
+			&& allowed
+			&& !matches_active
+			&& self.session_confirmed
+			&& self.active_guild.is_some()
+			&& self.active_guild == state.guild_id
+			&& let Some(channel) = state.channel_id
+			&& let Some((from, request)) = self.active
+			&& session.as_ref().is_some_and(|session| {
+				self.active_session
+					.as_ref()
+					.is_some_and(|active| active.expose() == session.as_str())
+			}) {
+			self.active = Some((channel, request));
+			self.stream = None;
+			self.watch = None;
+			self.camera = false;
+			matches_active = true;
+			emit(Event::Voice(voice::Event::Moved {
+				from,
+				channel,
+				request,
+			}))?;
+		}
+		if own && matches_active {
+			// Discord has applied the join, so any earlier hangup was processed before it.
+			self.superseded = None;
+		}
 		if own
 			&& allowed
 			&& state.channel_id.is_some()
@@ -1248,7 +1335,7 @@ mod tests {
 				.voice_states
 				.push(decode(br#"{"channel_id":"20","user_id":"5000"}"#).unwrap());
 			let Event::Voice(voice::Event::Snapshot { participants, .. }) =
-				calls.snapshot(&mut guild, true).unwrap()
+				calls.snapshot(&mut guild, true)
 			else {
 				panic!()
 			};
@@ -1414,17 +1501,6 @@ mod tests {
 					.is_err()
 			);
 			assert!(calls.departure_expired().is_some());
-			assert!(
-				calls
-					.packet(Command::Join {
-						channel: Id(2),
-						request: 8,
-						ring: false,
-						mute: false,
-						deaf: false,
-					})
-					.is_err()
-			);
 			calls
 				.dispatch(
 					"VOICE_STATE_UPDATE",
@@ -1453,6 +1529,42 @@ mod tests {
 				.unwrap();
 			calls.dispatch("VOICE_STATE_UPDATE",br#"{"guild_id":"9","channel_id":"10","user_id":"1","session_id":"synthetic-session"}"#,Some(Id(1)),&emit).unwrap();
 			assert!(calls.active.is_none());
+			// A hangup Discord never acknowledges must not refuse every later join.
+			let join = |request| Command::Join {
+				channel: Id(2),
+				request,
+				ring: false,
+				mute: false,
+				deaf: false,
+			};
+			calls.packet(join(9)).unwrap();
+			calls
+				.packet(Command::Leave {
+					channel: Id(2),
+					request: 9,
+				})
+				.unwrap();
+			assert!(calls.packet(join(10)).is_err());
+			assert!(calls.departure_expired().is_some());
+			assert!(calls.packet(join(10)).unwrap().is_some());
+			assert!(calls.departing.is_none());
+			// Its late acknowledgement then ends the old call, never the join that replaced it.
+			calls
+				.dispatch(
+					"VOICE_STATE_UPDATE",
+					br#"{"channel_id":null,"user_id":"1","session_id":"synthetic-late-session"}"#,
+					Some(Id(1)),
+					&emit,
+				)
+				.unwrap();
+			assert_eq!(calls.active, Some((Id(2), 10)));
+			assert!(matches!(
+				events.lock().unwrap().last(),
+				Some(Event::Voice(voice::Event::Departed {
+					channel: Id(2),
+					request: 9
+				}))
+			));
 		}
 	}
 	#[test]
@@ -2159,6 +2271,86 @@ mod tests {
 	}
 
 	#[test]
+	fn a_move_into_a_channel_absent_from_navigation_keeps_the_call() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		let update = |user: u64, channel: u64, session: &str| {
+			serde_json::to_vec(
+				&json!({"guild_id":Id(10),"channel_id":Id(channel),"user_id":Id(user),"session_id":session}),
+			)
+			.unwrap()
+		};
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 5,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				&update(1, 20, "local"),
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		confirm_transport(&mut calls, &emit);
+		events.lock().unwrap().clear();
+		// Someone else in an unknown channel never admits it.
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				&update(2, 21, "other"),
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(events.lock().unwrap().is_empty() && !calls.allowed.contains_key(&Id(21)));
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				&update(1, 21, "local"),
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert_eq!(calls.active, Some((Id(21), 5)));
+		assert!(matches!(
+			events.lock().unwrap()[..],
+			[
+				Event::Voice(voice::Event::Moved {
+					from: Id(20),
+					channel: Id(21),
+					request: 5
+				}),
+				Event::Voice(voice::Event::State {
+					channel: Some(Id(21)),
+					request: Some(5),
+					..
+				})
+			]
+		));
+		// Another client's session in an unknown channel is still a takeover.
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				&update(1, 22, "other-client"),
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(!calls.has_call() && !calls.allowed.contains_key(&Id(22)));
+	}
+
+	#[test]
 	fn guild_join_roster_and_departure_are_scoped_and_bounded() {
 		{
 			let mut calls = Calls::default();
@@ -2171,7 +2363,7 @@ mod tests {
 			};
 			let mut guild: GuildDto = decode(br#"{"id":"10","voice_states":[{"channel_id":"20","user_id":"2","mute":true,"deaf":true}],"members":[{"user":{"id":"2","username":"Synthetic","avatar":"0123456789abcdef0123456789abcdef"},"nick":"Room member"}]}"#).unwrap();
 			let Event::Voice(voice::Event::Snapshot { participants, .. }) =
-				calls.snapshot(&mut guild, false).unwrap()
+				calls.snapshot(&mut guild, false)
 			else {
 				panic!("roster");
 			};
@@ -2322,9 +2514,8 @@ mod tests {
 				.collect();
 			assert!(matches!(
 				calls.snapshot(&mut guild, false),
-				Err(Failure::CapacityAt(
-					"Voice roster participant limit exceeded"
-				))
+				Event::Voice(voice::Event::Snapshot { participants, .. })
+					if participants.len() == voice::MAX_ROSTER
 			));
 		}
 		{
@@ -2570,5 +2761,102 @@ mod tests {
 			&emit,
 		).unwrap();
 		assert_eq!(events.lock().unwrap().len(), 4);
+	}
+
+	#[test]
+	fn a_private_call_stream_names_its_owner_for_the_sound_cue() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), None);
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 7,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		// Another participant's stream is announced by its key: private calls do not set
+		// `self_stream` on their participants, so the live badge and cue need this event.
+		calls
+			.dispatch(
+				"STREAM_CREATE",
+				br#"{"stream_key":"call:20:2","rtc_server_id":"30","rtc_channel_id":"31"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(matches!(
+			events.lock().unwrap().pop().unwrap(),
+			Event::Voice(voice::Event::ParticipantStream {
+				channel: Id(20),
+				user: Id(2),
+				streaming: true,
+			})
+		));
+		// Another conversation's stream and a viewer refresh say nothing about this call.
+		for (kind, data) in [
+			("STREAM_CREATE", br#"{"stream_key":"call:21:2"}"#.as_slice()),
+			("STREAM_DELETE", br#"{"stream_key":"call:21:2"}"#.as_slice()),
+			(
+				"STREAM_UPDATE",
+				br#"{"stream_key":"call:20:2","viewer_ids":[]}"#.as_slice(),
+			),
+		] {
+			calls.dispatch(kind, data, Some(Id(1)), &emit).unwrap();
+			assert!(events.lock().unwrap().is_empty(), "{kind}");
+		}
+		calls
+			.dispatch(
+				"STREAM_DELETE",
+				br#"{"stream_key":"call:20:2"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(matches!(
+			events.lock().unwrap().pop().unwrap(),
+			Event::Voice(voice::Event::ParticipantStream {
+				channel: Id(20),
+				user: Id(2),
+				streaming: false,
+			})
+		));
+		// Leaving the call keeps the channel as an allowed private conversation: a later
+		// deletion still clears the retained share, while a creation needs the joined call.
+		calls.active = None;
+		calls
+			.dispatch(
+				"STREAM_DELETE",
+				br#"{"stream_key":"call:20:2"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(matches!(
+			events.lock().unwrap().pop().unwrap(),
+			Event::Voice(voice::Event::ParticipantStream {
+				channel: Id(20),
+				user: Id(2),
+				streaming: false,
+			})
+		));
+		calls
+			.dispatch(
+				"STREAM_CREATE",
+				br#"{"stream_key":"call:20:2","rtc_server_id":"30","rtc_channel_id":"31"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(
+			events.lock().unwrap().is_empty(),
+			"a creation needs the joined call"
+		);
 	}
 }

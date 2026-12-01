@@ -337,6 +337,7 @@ mod tests {
 			channel: Id(1),
 			kind: 0,
 			author: User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(9),
@@ -362,6 +363,7 @@ mod tests {
 			reply_deleted: false,
 			interaction: None,
 			forwarded: false,
+			forward_origin: None,
 			unsupported: false,
 			components: vec![],
 			application_id: None,
@@ -380,6 +382,8 @@ mod tests {
 			gateway_connected: true,
 			channels: (1..=20)
 				.map(|id| Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,

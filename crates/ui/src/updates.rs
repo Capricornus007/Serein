@@ -262,9 +262,15 @@ impl MessagingUi {
 			String::new()
 		} else {
 			format!(
-				"\n- **Graphics:** {} ({} preference)",
+				"\n- **Graphics:** {} ({} preference; requested API: {}{})",
 				self.gpu_adapter,
-				self.gpu_preference.label()
+				self.gpu_preference.label(),
+				self.startup_graphics_api.label(),
+				if self.graphics_api_env_override {
+					"; WGPU_BACKEND override"
+				} else {
+					""
+				}
 			)
 		};
 
@@ -287,14 +293,8 @@ impl MessagingUi {
 		ctx.request_repaint_after(std::time::Duration::from_secs(3));
 	}
 
-	/// Update controls for the signed-out header, rendered inside its menu popup so the
-	/// screen never grows a second, movable window.
-	pub fn updates_menu(&mut self, ui: &mut egui::Ui, demo: bool) {
-		ui.set_min_width(340.0);
-		ui.set_max_width(340.0);
-		self.update_settings(ui, demo);
-	}
-
+	/// Version, update controls and support tools: the Updates settings page, also offered on the
+	/// sign-in screen.
 	pub(super) fn update_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		let colors = design::palette(ui);
 		design::card(ui, |ui| {
@@ -426,7 +426,7 @@ impl MessagingUi {
 						"updates-update-settings-published-stable-releases-switching-channels-never-installs-an-older-ver"
 					}),
 					|ui| {
-						egui::ComboBox::from_id_salt("update-release-channel")
+						crate::design::Select::from_id_salt("update-release-channel")
 							.selected_text(crate::i18n::translate_if_key(
 								&(if self.updates.nightly {
 									crate::i18n::translate("updates-update-settings-nightly")
@@ -583,7 +583,7 @@ impl MessagingUi {
 						"updates-update-settings-timings-stages-and-failures-in-one-local-file-no-account-channel-or"
 					}),
 					|ui| {
-						egui::ComboBox::from_id_salt("diagnostic-log-level")
+						crate::design::Select::from_id_salt("diagnostic-log-level")
 							.selected_text(log_level_label(self.diagnostics_log))
 							.width(ui.available_width().min(160.0))
 							.show_ui(ui, |ui| {

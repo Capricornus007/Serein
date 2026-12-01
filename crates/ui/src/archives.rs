@@ -94,7 +94,7 @@ impl ArchivesUi {
 							if supports_private {
 								let mut kind = view.kind;
 								ui.add_enabled_ui(allowed && !view.loading, |ui| {
-									egui::ComboBox::from_id_salt(("archive-kind", parent))
+									crate::design::Select::from_id_salt(("archive-kind", parent))
 										.width(112.0)
 										.selected_text(match kind {
 											Kind::Public => "Public",
@@ -171,13 +171,20 @@ impl ArchivesUi {
 					if let Some(error) = view.error {
 						crate::dialog::notice(ui, crate::dialog::Level::Error, error);
 					}
+					// Every archive request clears its page, so a loading view lists no threads.
 					if view.loading {
-						ui.horizontal(|ui| {
-							ui.spinner();
-							ui.label(crate::i18n::translate(
-								"archives-show-loading-older-threads",
-							));
-						});
+						crate::skeleton::cards(
+							ui,
+							&crate::i18n::translate("archives-show-loading-older-threads"),
+							crate::skeleton::Card {
+								height: CARD_HEIGHT,
+								avatar: 0.0,
+								gap: CARD_GAP,
+								lines: 0,
+							},
+							// The older list holds about four cards before it scrolls.
+							4,
+						);
 					}
 					if let Some(page) = &view.page {
 						let older: Vec<_> = page
@@ -384,6 +391,8 @@ mod tests {
 
 	fn channel(id: u64, kind: u8, parent_id: Option<Id>) -> Channel {
 		Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(id),
 			guild: Some(Id(100)),
 			parent_id,
@@ -516,12 +525,14 @@ mod tests {
 					webhook: false,
 					kind: Default::default(),
 					discriminator: 0,
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 				}),
 				auth: client_core::auth::AuthState::Authenticated,
 				gateway_connected: true,
 				guilds: vec![model::Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(100),

@@ -10,6 +10,7 @@ use crate::{attachments, design, icons};
 pub struct UploadFile {
 	pub bytes: u64,
 	pub preview: Option<egui::TextureHandle>,
+	pub spoiler: bool,
 }
 pub struct Upload {
 	pub nonce: String,
@@ -29,8 +30,9 @@ const MAX_WIDTH: f32 = 432.0;
 pub fn show(
 	ui: &mut egui::Ui,
 	pending: &Pending,
-	// Whether the row continues a group, and the gap above a new group.
-	(compact, gap, irc): (bool, i8, bool),
+	// Whether the row continues a group, the gap above a new group, and its selection order
+	// after every sent message.
+	(compact, gap, irc, item): (bool, i8, bool, u64),
 	state: &State,
 	media: (
 		&mut crate::avatars::Avatars,
@@ -170,7 +172,8 @@ pub fn show(
 							let id = ui.scope_id().with("spoilers");
 							let mut revealed =
 								ui.data_mut(|data| data.get_temp::<u32>(id).unwrap_or(0));
-							let mut surface = crate::select::Surface::new(ui, "pending-body");
+							let mut surface =
+								crate::select::Surface::new(ui, "pending-body").ordered(item, 2);
 							let jumbo = formatted.jumbo();
 							text_line = ui
 								.scope(|ui| {
@@ -290,7 +293,7 @@ fn files(ui: &mut egui::Ui, pending: &Pending, upload: Option<&Upload>) {
 		for row in images.chunks(columns) {
 			ui.horizontal_top(|ui| {
 				for (filename, texture) in row {
-					let source = texture.size_vec2();
+					let source = texture.resolution_vec2();
 					let scale = (size.x / source.x).min(size.y / source.y);
 					let artwork = attachments::artwork_edge(filename);
 					let fitted = if let Some(edge) = artwork {
@@ -348,9 +351,13 @@ fn files(ui: &mut egui::Ui, pending: &Pending, upload: Option<&Upload>) {
 						if let Some(file) = file(index) {
 							ui.add(
 								egui::Label::new(
-									RichText::new(attachments::format_size(file.bytes))
-										.size(12.0)
-										.color(colors.muted),
+									RichText::new(if file.spoiler {
+										crate::i18n::translate("attachments-spoiler-label")
+									} else {
+										attachments::format_size(file.bytes)
+									})
+									.size(12.0)
+									.color(colors.muted),
 								)
 								.selectable(false),
 							);

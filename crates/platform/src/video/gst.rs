@@ -44,7 +44,13 @@ pub struct Decoder {
 	audio_done: bool,
 	/// Presentation time of the last picture handed out; decoders may repeat a frame at EOS.
 	last_video_pts: f64,
+	/// Plane buffers of pictures the caller is done with: see [`Decoder::recycle`].
+	spare: Vec<Vec<u8>>,
 }
+
+/// Returned plane buffers kept for the next pictures; more than the caller holds at once
+/// would only be memory.
+const MAX_SPARE: usize = 2;
 
 impl Drop for Decoder {
 	fn drop(&mut self) {
@@ -80,12 +86,13 @@ impl Decoder {
 		source.seek(SeekFrom::Start(0)).map_err(|_| INVALID)?;
 		let mut header = [0_u8; 8];
 		source.read_exact(&mut header).map_err(|_| INVALID)?;
-		// Same container gate as the other platforms: only MPEG-4/QuickTime attachments.
-		if length < 8
-			|| !matches!(
-				&header[4..],
-				b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide"
-			) {
+		// Admit MPEG-4/QuickTime and WebM/Matroska, matching the Windows decoder.
+		let mp4 = matches!(
+			&header[4..],
+			b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide"
+		);
+		let ebml = header[..4] == [0x1a, 0x45, 0xdf, 0xa3];
+		if length < 8 || (!mp4 && !ebml) {
 			return Err(UNSUPPORTED);
 		}
 		gst::init().map_err(|_| UNSUPPORTED)?;
@@ -121,6 +128,7 @@ impl Decoder {
 				.build(),
 		);
 		let decodebin = make("decodebin")?;
+		skip_nvidia_decoders(&decodebin);
 		pipeline
 			.add_many([appsrc.upcast_ref::<gst::Element>(), &decodebin])
 			.map_err(|_| UNSUPPORTED)?;
@@ -129,7 +137,7 @@ impl Decoder {
 		let video = gst_app::AppSink::builder().build();
 		video.set_caps(Some(&planar_caps()));
 		video.set_sync(false);
-		video.set_max_buffers(4);
+		video.set_max_buffers(2);
 		video.set_drop(false);
 		let audio = gst_app::AppSink::builder().build();
 		audio.set_caps(Some(
@@ -169,7 +177,7 @@ impl Decoder {
 					link_branch(
 						&pipeline,
 						pad,
-						&["queue", "videoflip", "videoconvert"],
+						&["videoflip", "videoscale", "videoconvert", "queue"],
 						&[("videoflip", "video-direction", "auto")],
 						video.upcast_ref(),
 					)
@@ -240,6 +248,7 @@ impl Decoder {
 			video_done: false,
 			audio_done: !has_audio,
 			last_video_pts: f64::NEG_INFINITY,
+			spare: Vec::new(),
 		})
 	}
 
@@ -294,8 +303,21 @@ impl Decoder {
 		self.last_video_pts = pts;
 		Ok(Poll::Ready(Some(Sample::Video {
 			pts: self.last_video_pts,
-			picture: picture(&sample, super::check_dimensions)?,
+			picture: picture_into(
+				&sample,
+				super::check_dimensions,
+				self.spare.pop().unwrap_or_default(),
+			)?,
 		})))
+	}
+
+	/// Takes back a picture the caller has shown, so the next one is packed into its
+	/// buffer. A fresh multi-megabyte buffer per frame is paged in by the kernel every
+	/// time; a reused one is not.
+	pub fn recycle(&mut self, picture: Picture) {
+		if self.spare.len() < MAX_SPARE {
+			self.spare.push(picture.data);
+		}
 	}
 
 	pub fn poll_audio(&mut self) -> Result<Poll<Option<Sample>>, &'static str> {
@@ -363,6 +385,28 @@ fn make(name: &str) -> Result<gst::Element, &'static str> {
 		.map_err(|_| UNSUPPORTED)
 }
 
+fn skips_decoder(factory: &gst::ElementFactory) -> bool {
+	factory.has_type(gst::ElementFactoryType::DECODER)
+		&& factory
+			.plugin_name()
+			.is_some_and(|plugin| plugin == "nvcodec")
+}
+
+fn skip_nvidia_decoders(decodebin: &gst::Element) {
+	let Some(results) = gst::glib::Type::from_name("GstAutoplugSelectResult")
+		.and_then(gst::glib::EnumClass::with_type)
+	else {
+		return;
+	};
+	decodebin.connect("autoplug-select", false, move |args| {
+		let skip = args
+			.get(3)
+			.and_then(|value| value.get::<gst::ElementFactory>().ok())
+			.is_some_and(|factory| skips_decoder(&factory));
+		results.to_value_by_nick(if skip { "skip" } else { "try" })
+	});
+}
+
 /// Create, add and link a branch behind a freshly exposed decodebin pad.
 fn link_branch(
 	pipeline: &gst::Pipeline,
@@ -379,6 +423,14 @@ fn link_branch(
 				element.set_property_from_str(name, value);
 			}
 		}
+		if *factory == "videoscale" {
+			bound_playback_scale(&element, sink)?;
+		}
+		if *factory == "queue" && factories.contains(&"videoscale") {
+			// Raw video reaches this queue only after scaling. Bound both bytes and count.
+			element.set_property("max-size-buffers", 2_u32);
+			element.set_property("max-size-bytes", super::MAX_FRAME_BYTES as u32);
+		}
 		elements.push(element);
 	}
 	elements.push(sink.clone());
@@ -392,6 +444,41 @@ fn link_branch(
 	for element in &elements {
 		element.sync_state_with_parent().map_err(|_| UNSUPPORTED)?;
 	}
+	Ok(())
+}
+
+/// Negotiate the oriented source into a bounded output before any application queue.
+/// The probe runs before videoscale handles CAPS, so the downstream size is available
+/// for negotiation, including later resolution/rotation changes.
+fn bound_playback_scale(scale: &gst::Element, sink: &gst::Element) -> Result<(), &'static str> {
+	let pad = scale.static_pad("sink").ok_or(INVALID)?;
+	let sink = sink.clone();
+	pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, probe| {
+		let Some(gst::PadProbeData::Event(event)) = &probe.data else {
+			return gst::PadProbeReturn::Ok;
+		};
+		let gst::EventView::Caps(event) = event.view() else {
+			return gst::PadProbeReturn::Ok;
+		};
+		let fitted = gst_video::VideoInfo::from_caps(event.caps())
+			.ok()
+			.and_then(|info| super::playback_dimensions(info.width(), info.height()).ok());
+		let Some((width, height)) = fitted else {
+			let _ = sink.post_message(gst::message::Error::new(gst::StreamError::Format, INVALID));
+			return gst::PadProbeReturn::Drop;
+		};
+		let mut caps = planar_caps();
+		let structure = caps
+			.make_mut()
+			.structure_mut(0)
+			.expect("one video structure");
+		structure.set("width", width as i32);
+		structure.set("height", height as i32);
+		if sink.property::<Option<gst::Caps>>("caps").as_ref() != Some(&caps) {
+			sink.set_property("caps", &caps);
+		}
+		gst::PadProbeReturn::Ok
+	});
 	Ok(())
 }
 
@@ -521,9 +608,19 @@ pub(super) fn planar_caps() -> gst::Caps {
 }
 
 /// Copies one NV12 or I420 sample into a tightly packed [`Picture`] with its colorimetry.
+#[cfg(test)]
 pub(super) fn picture(
 	sample: &gst::Sample,
 	check_dimensions: fn(u32, u32) -> Result<(), &'static str>,
+) -> Result<Picture, &'static str> {
+	picture_into(sample, check_dimensions, Vec::new())
+}
+
+/// Copies one NV12 or I420 sample into `data`'s allocation; whatever it held is discarded.
+pub(super) fn picture_into(
+	sample: &gst::Sample,
+	check_dimensions: fn(u32, u32) -> Result<(), &'static str>,
+	mut data: Vec<u8>,
 ) -> Result<Picture, &'static str> {
 	let caps = sample.caps().ok_or(INVALID)?;
 	let info = gst_video::VideoInfo::from_caps(caps).map_err(|_| INVALID)?;
@@ -562,7 +659,8 @@ pub(super) fn picture(
 		Layout::Nv12 => &[(w, h), (chroma_w * 2, chroma_h)],
 		_ => &[(w, h), (chroma_w, chroma_h), (chroma_w, chroma_h)],
 	};
-	let mut data = Vec::with_capacity(len);
+	data.clear();
+	data.reserve_exact(len);
 	for (plane, &(row_bytes, rows)) in planes.iter().enumerate() {
 		let stride = frame
 			.plane_stride()
@@ -657,7 +755,7 @@ mod tests {
 	}
 
 	#[test]
-	fn live_uhd_samples_copy_planes_but_inline_and_oversized_samples_stay_bounded() {
+	fn uhd_samples_copy_planes_and_oversized_samples_stay_bounded() {
 		gst::init().unwrap();
 		let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::I420, 3840, 2160)
 			.build()
@@ -669,7 +767,8 @@ mod tests {
 			.caps(&info.to_caps().unwrap())
 			.buffer(&gst::Buffer::from_slice(bytes))
 			.build();
-		assert!(picture(&sample, super::super::check_dimensions).is_err());
+		// Inline playback shares the live 4K bound.
+		assert!(picture(&sample, super::super::check_dimensions).is_ok());
 		let decoded = picture(&sample, super::super::check_live_dimensions).unwrap();
 		assert_eq!((decoded.width, decoded.height), (3840, 2160));
 		assert!(decoded.is_valid());
@@ -686,6 +785,10 @@ mod tests {
 			assert_eq!(
 				picture(&sample, super::super::check_live_dimensions),
 				Err("Live playback supports videos up to 4K (3840×2160).")
+			);
+			assert_eq!(
+				picture(&sample, super::super::check_dimensions),
+				Err(super::super::TOO_LARGE)
 			);
 		}
 	}
@@ -731,6 +834,34 @@ mod tests {
 		assert!(
 			dropped.load(Ordering::Acquire),
 			"dropped decoder leaked its pipeline"
+		);
+	}
+
+	#[test]
+	fn attachments_decode_without_nvidia_hardware_decoders() {
+		gst::init().unwrap();
+		if let Some(factory) = gst::ElementFactory::find("nvh264dec") {
+			assert!(skips_decoder(&factory));
+		}
+		let mut decoder = Decoder::open(Box::new(std::io::Cursor::new(FIXTURE))).unwrap();
+		let started = std::time::Instant::now();
+		while !matches!(decoder.poll_video().unwrap(), Poll::Ready(Some(_))) {
+			assert!(started.elapsed().as_secs() < 20, "no H.264 picture decoded");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+		let mut decoders = Vec::new();
+		let mut elements = decoder.pipeline.iterate_recurse();
+		while let Ok(Some(element)) = elements.next() {
+			if let Some(factory) = element.factory()
+				&& factory.has_type(gst::ElementFactoryType::DECODER)
+			{
+				decoders.push(factory.name().to_string());
+			}
+		}
+		assert!(!decoders.is_empty());
+		assert!(
+			decoders.iter().all(|name| !name.starts_with("nv")),
+			"{decoders:?}"
 		);
 	}
 
@@ -798,5 +929,73 @@ mod tests {
 		assert!(wait_for_sample(&mut decoder, Decoder::poll_audio).is_none());
 		assert!(wait_for_sample(&mut decoder, Decoder::poll_video).is_some());
 		assert!(Decoder::open(Box::new(std::io::Cursor::new(vec![0_u8; 64]))).is_err());
+	}
+	#[test]
+	fn encoded_attachment_larger_than_the_texture_edge_decodes_to_a_bounded_picture() {
+		let bytes = include_bytes!("../../../../apps/desktop/tests/fixtures/video-wide.mov");
+		let mut decoder = Decoder::open(Box::new(std::io::Cursor::new(bytes.as_slice()))).unwrap();
+		assert_eq!((decoder.info().width, decoder.info().height), (3840, 60));
+		let Sample::Video { picture, .. } =
+			wait_for_sample(&mut decoder, Decoder::poll_video).unwrap()
+		else {
+			panic!("missing video picture");
+		};
+		assert_eq!((picture.width, picture.height), (3840, 60));
+		assert!(picture.is_valid());
+	}
+
+	#[test]
+	fn oversized_rotated_sources_are_scaled_before_reaching_the_frame_queue() {
+		gst::init().unwrap();
+		let pipeline = gst::Pipeline::new();
+		let _stop = StopOnError(Some(pipeline.clone()));
+		let source = make("videotestsrc").unwrap();
+		source.set_property("num-buffers", 1_i32);
+		let filter = make("capsfilter").unwrap();
+		let input = gst_video::VideoInfo::builder(gst_video::VideoFormat::I420, 4160, 2080)
+			.build()
+			.unwrap();
+		filter.set_property("caps", input.to_caps().unwrap());
+		pipeline.add_many([&source, &filter]).unwrap();
+		source.link(&filter).unwrap();
+		let sink = gst_app::AppSink::builder()
+			.sync(false)
+			.max_buffers(1)
+			.build();
+		sink.set_caps(Some(&planar_caps()));
+		link_branch(
+			&pipeline,
+			&filter.static_pad("src").unwrap(),
+			&["videoflip", "videoscale", "videoconvert", "queue"],
+			&[("videoflip", "video-direction", "90r")],
+			sink.upcast_ref(),
+		)
+		.unwrap();
+		pipeline.set_state(gst::State::Playing).unwrap();
+		let sample = sink
+			.try_pull_sample(gst::ClockTime::from_seconds(10))
+			.unwrap();
+		let decoded = picture(&sample, super::super::check_dimensions).unwrap();
+		assert_eq!((decoded.width, decoded.height), (1920, 3840));
+		assert!(decoded.is_valid());
+	}
+
+	#[test]
+	fn webm_attachment_decodes_and_seeks() {
+		let bytes = include_bytes!("../../../../apps/desktop/tests/fixtures/video.webm");
+		let mut decoder = Decoder::open(Box::new(std::io::Cursor::new(bytes.as_slice()))).unwrap();
+		assert_eq!((decoder.info().width, decoder.info().height), (320, 180));
+		let Some(Sample::Video { picture, .. }) =
+			wait_for_sample(&mut decoder, Decoder::poll_video)
+		else {
+			panic!("no frame");
+		};
+		assert!(picture.is_valid());
+		decoder.seek(1.0).unwrap();
+		let Some(Sample::Video { pts, .. }) = wait_for_sample(&mut decoder, Decoder::poll_video)
+		else {
+			panic!("no frame after seek");
+		};
+		assert!((0.9..1.2).contains(&pts), "{pts}");
 	}
 }

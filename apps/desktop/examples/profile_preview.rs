@@ -26,6 +26,14 @@ struct Preview {
 	frames: u8,
 	/// Wheel distance and pointer position injected over the first frames, for pages below the fold.
 	scroll: Option<(f32, egui::Pos2)>,
+	/// Demo-only message hover position and whether Shift is held.
+	toolbar_hover: Option<(egui::Pos2, bool)>,
+	/// Demo-only primary click injected after the first frames, to open a popup.
+	click: Option<egui::Pos2>,
+	/// Input frames seen, counted in every mode so `--interactive` still gets the click.
+	inputs: u8,
+	/// Close settings on the first frame before presenting the conversation.
+	close_settings: bool,
 	requested: bool,
 	screenshot: Option<std::sync::mpsc::Receiver<Arc<egui::ColorImage>>>,
 	writer: Option<JoinHandle<Result<(), String>>>,
@@ -39,6 +47,36 @@ impl eframe::App for Preview {
 	}
 
 	fn raw_input_hook(&mut self, _: &egui::Context, raw_input: &mut egui::RawInput) {
+		if self.close_settings && self.inputs == 0 {
+			// The Chat settings page shares its route name with the timeline's semantic page.
+			// Close it first so this fixture reaches the conversation.
+			raw_input.events.push(egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			});
+		}
+		if let Some((at, shift)) = self.toolbar_hover {
+			raw_input.events.push(egui::Event::PointerMoved(at));
+			raw_input
+				.events
+				.push(egui::Event::ModifiersChanged(if shift {
+					egui::Modifiers::SHIFT
+				} else {
+					egui::Modifiers::NONE
+				}));
+		}
+		if let Some(at) = self.click.filter(|_| (4..=5).contains(&self.inputs)) {
+			raw_input.events.push(egui::Event::PointerMoved(at));
+			raw_input.events.push(egui::Event::PointerButton {
+				pos: at,
+				button: egui::PointerButton::Primary,
+				pressed: self.inputs == 4,
+				modifiers: egui::Modifiers::NONE,
+			});
+		}
 		if let Some((distance, at)) = self.scroll.filter(|_| (1..=3).contains(&self.frames)) {
 			raw_input.events.push(egui::Event::PointerMoved(at));
 			raw_input.events.push(egui::Event::MouseWheel {
@@ -49,6 +87,7 @@ impl eframe::App for Preview {
 				modifiers: egui::Modifiers::NONE,
 			});
 		}
+		self.inputs = self.inputs.saturating_add(1);
 	}
 
 	fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
@@ -121,7 +160,8 @@ impl eframe::App for Preview {
 					for y in 0..64 {
 						for x in 0..64 {
 							if (x / 8 + y / 8) % 2 == 0 {
-								image.pixels[y * 64 + x] = egui::Color32::from_rgb(100, 205, 175);
+								image.pixels_mut()[y * 64 + x] =
+									egui::Color32::from_rgb(100, 205, 175);
 							}
 						}
 					}
@@ -168,17 +208,17 @@ impl eframe::App for Preview {
 				let output = self.output.clone();
 				let thumbnail = self.thumbnail;
 				self.writer = Some(std::thread::spawn(move || {
-					if image.size[0] > 4096 || image.size[1] > 4096 {
+					if image.resolution()[0] > 4096 || image.resolution()[1] > 4096 {
 						return Err("Screenshot exceeds the 4096-pixel dimension limit".into());
 					}
 					let pixels: Vec<u8> = image
-						.pixels
+						.pixels()
 						.iter()
 						.flat_map(|pixel| pixel.to_srgba_unmultiplied())
 						.collect();
 					let image = image::RgbaImage::from_raw(
-						image.size[0] as u32,
-						image.size[1] as u32,
+						image.resolution()[0] as u32,
+						image.resolution()[1] as u32,
 						pixels,
 					)
 					.ok_or("Invalid screenshot pixel count")?;
@@ -229,6 +269,62 @@ impl eframe::App for Preview {
 	}
 }
 
+/// The desktop binary owns `--demo-loading`. This example includes the same
+/// server-settings fixture, which asks the crate root whether loads stay pending.
+fn demo_loading() -> bool {
+	std::env::args().any(|arg| arg == "--demo-loading" || arg == "--demo-loading=partial")
+}
+
+/// Two synthetic roles on the demo conversation. Author 1 has both, so the higher
+/// dark red role colors that name. Author 2 has only the pink role.
+fn prime_name_colors(state: &mut client_core::State) {
+	let guild = model::Id(10);
+	let red = model::Id(201);
+	let pink = model::Id(202);
+	for (id, name, color, position) in [
+		(red, "Synthetic operative", 0xBD_202A_u32, 8_i32),
+		(pink, "Synthetic personnel", 0xFF_7C7C_u32, 2),
+	] {
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::Permissions(client_core::permissions::Event::Role {
+				guild,
+				role: model::permissions::Role {
+					id,
+					name: name.into(),
+					bits: 0,
+					color,
+					secondary_color: None,
+					tertiary_color: None,
+					position,
+					hoist: false,
+					managed: false,
+				},
+			}),
+		});
+	}
+	state
+		.timeline
+		.apply_author_membership(model::Id(1), &[red, pink], None);
+	state
+		.timeline
+		.apply_author_membership(model::Id(2), &[pink], None);
+}
+
+/// Gives the voice fixture's participants the synthetic name-color roles; Fern keeps none.
+fn prime_voice_roles(state: &mut client_core::State) {
+	prime_name_colors(state);
+	for (index, roles) in [
+		(0, vec![model::Id(201)]),
+		(1, vec![model::Id(202)]),
+		(3, vec![model::Id(201), model::Id(202)]),
+	] {
+		if let Some(member) = state.voice.roster[index].member.as_mut() {
+			member.roles = roles;
+		}
+	}
+}
+
 fn prime_profile(state: &mut client_core::State) {
 	if let Some(client_core::Command::EditProfile { user, request, .. }) = state.load_own_profile()
 	{
@@ -245,6 +341,56 @@ fn prime_profile(state: &mut client_core::State) {
 	}
 }
 
+/// Role ids for the profile-card fixture, in snowflake order rather than hierarchy.
+fn profile_card_role_ids() -> Vec<model::Id> {
+	vec![
+		model::Id(101),
+		model::Id(102),
+		model::Id(103),
+		model::Id(104),
+	]
+}
+
+/// Puts four roles in the catalog in an order that is not top-of-hierarchy first.
+/// Reversing the stored list yields Member, Moderator, Guest, Owner.
+/// `owner` makes you the server owner, so you may assign the member's roles.
+fn install_profile_roles(state: &mut client_core::State, owner: bool) {
+	let mut permissions = test_support::permission_snapshot(state);
+	if let Some(guild) = permissions
+		.guilds
+		.iter_mut()
+		.find(|guild| guild.id == model::Id(10))
+	{
+		let mut roles = guild.roles.clone().unwrap_or_default();
+		roles.truncate(1);
+		let role = |id, position, name: &str, color| model::permissions::Role {
+			id: model::Id(id),
+			name: name.into(),
+			bits: 0,
+			color,
+			secondary_color: None,
+			tertiary_color: None,
+			position,
+			hoist: false,
+			managed: false,
+		};
+		roles.extend([
+			role(104, 9, "Owner", 0xE74C3C),
+			role(101, 1, "Guest", 0x95A5A6),
+			role(103, 6, "Moderator", 0x3498DB),
+			role(102, 2, "Member", 0x2ECC71),
+		]);
+		guild.roles = Some(roles);
+		if owner {
+			guild.owner = state.user.as_ref().map(|own| own.id);
+		}
+	}
+	state
+		.permissions
+		.replace(permissions)
+		.expect("synthetic profile roles");
+}
+
 /// Opaque external artwork reference; only generated pixels are served in this example.
 const PROXY_ART: &str = "external/abcdefghijklmnopqrstuvwxyzABCDEFG/%3Falbum%3Dart%2Fcover/https/example.invalid/cover%2Epng";
 
@@ -256,6 +402,7 @@ fn prime_activities(state: &mut client_core::State, proxy_artwork: bool) {
 			name: name.into(),
 			details: details.map(Into::into),
 			state: state.map(Into::into),
+			large_text: None,
 			image: None,
 			small_image: None,
 			ends_at: None,
@@ -690,7 +837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let args: Vec<_> = std::env::args().skip(1).collect();
 	let value = |prefix: &str| args.iter().find_map(|arg| arg.strip_prefix(prefix));
 	if !args.iter().any(|arg| arg == "--demo") {
-		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=stickers|slash-commands|slash-command-search|slash-command-options|profile|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|updates|general|chat|language|notifications|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--proxy-artwork] [--width=1120] [--height=760] [--scroll=PIXELS] [--keybinds-custom] [--light] [--toasts] [--compact] [--transparency=0..100]".into());
+		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=stickers|slash-commands|slash-command-search|slash-command-options|profile|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|updates|general|chat|language|notifications|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--proxy-artwork] [--width=1120] [--height=760] [--scroll=PIXELS] [--toolbar-hover=normal|shift] [--close-settings] [--name-colors] [--voice-roles] [--keybinds-custom] [--keybinds-side] [--light] [--toasts] [--compact] [--transparency=0..100]".into());
 	}
 	let smoke = args.iter().any(|arg| arg == "--smoke");
 	let interactive = args.iter().any(|arg| arg == "--interactive");
@@ -699,7 +846,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			.or((smoke || interactive).then_some(""))
 			.ok_or("Missing --output=PATH.png")?,
 	);
-	let page = value("--page=").unwrap_or("profile").to_owned();
+	let mut page = value("--page=").unwrap_or("profile").to_owned();
 	if !matches!(
 		page.as_str(),
 		"profile"
@@ -757,6 +904,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if !(500.0..=1920.0).contains(&width) || !(520.0..=1200.0).contains(&height) {
 		return Err("Viewport must be 500-1920 by 520-1200".into());
 	}
+	let toolbar_hover = value("--toolbar-hover=")
+		.map(|mode| {
+			let shift = match mode {
+				"normal" => false,
+				"shift" => true,
+				_ => return Err("Hover mode must be normal or shift"),
+			};
+			Ok((egui::pos2(width * 0.625, height * 0.525), shift))
+		})
+		.transpose()?;
+	if toolbar_hover.is_some() {
+		page = "chat".into();
+	}
+	let name_colors = args.iter().any(|arg| arg == "--name-colors");
+	// --voice-roles shows the offline voice fixture with colored roles on its participants.
+	let voice_roles = args.iter().any(|arg| arg == "--voice-roles");
+	// `--click=X,Y` presses the primary button there; `--manage-roles` makes you the owner.
+	let click = value("--click=")
+		.map(|at| {
+			let (x, y) = at.split_once(',').ok_or("Click must be X,Y")?;
+			Ok::<_, Box<dyn std::error::Error>>(egui::pos2(x.parse()?, y.parse()?))
+		})
+		.transpose()?;
+	let manage_roles = args.iter().any(|arg| arg == "--manage-roles");
+	let close_settings = toolbar_hover.is_some()
+		|| name_colors
+		|| voice_roles
+		|| args.iter().any(|arg| arg == "--close-settings");
 	let forum_tags: Vec<_> = value("--tags=")
 		.map(|list| {
 			list.split(',')
@@ -828,6 +1003,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			} else {
 				test_support::demo_state()
 			};
+			if toolbar_hover.is_some() || close_settings {
+				state = test_support::chat_demo_state();
+			}
+			if voice_roles {
+				state = test_support::voice_demo_state();
+				prime_voice_roles(&mut state);
+			}
+			if name_colors {
+				prime_name_colors(&mut state);
+			}
 			if activities {
 				prime_activities(&mut state, proxy_artwork);
 			}
@@ -1115,6 +1300,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			} else if page == "profile-card" {
 				state.demo = false;
 				state.gateway_connected = true;
+				state.selected = Some(model::Id(20));
+				install_profile_roles(&mut state, manage_roles);
+				if manage_roles {
+					state.auth = client_core::auth::AuthState::Authenticated;
+				}
 				let mut user = test_support::message(1, model::Id(20)).author;
 				style_name(&mut user);
 				state.members = Some(model::MemberList {
@@ -1130,7 +1320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					slots: vec![Some(model::MemberSlot::Person(model::Member {
 						user: user.clone(),
 						nick: None,
-						roles: vec![],
+						roles: profile_card_role_ids(),
 						status: Some("online".into()),
 						// `--status=` gives the synthetic member a custom status.
 						custom_status: card_status.clone(),
@@ -1143,6 +1333,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 							..Default::default()
 						},
 					}))],
+				});
+				let mut profile = ui::synthetic_own_profile(&user);
+				profile.bio = "Synthetic member used to check role order.".into();
+				profile.board = None;
+				profile.badges.clear();
+				profile.connections.clear();
+				profile.guild = Some(model::GuildProfile {
+					guild: model::Id(10),
+					roles: profile_card_role_ids(),
+					nick: None,
+					avatar: None,
+					banner: None,
+					bio: String::new(),
+					pronouns: String::new(),
+					joined_at: Some("2026-01-01T00:00:00Z".into()),
+				});
+				state.profile = Some(client_core::profile::ProfileView {
+					user: user.id,
+					guild: Some(model::Id(10)),
+					request: 0,
+					loading: false,
+					error: None,
+					data: Some(profile),
 				});
 				// `--private` serves the card a private profile, as Discord sends a non-friend.
 				let guild = Some(model::Id(10));
@@ -1253,6 +1466,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						},
 					];
 				}
+				if page == "keybinds" && args.iter().any(|arg| arg == "--keybinds-side") {
+					// Synthetic binding; no saved preference is read.
+					messaging.keybinds.push_to_talk = model::KeyChord::new("ControlRight", 0);
+				}
 				if page == "storage" {
 					// Synthetic measurements; the demo image worker keeps no disk cache.
 					messaging.image_cache_usage = Some([
@@ -1347,6 +1564,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				proxy_artwork,
 				frames: 0,
 				scroll,
+				toolbar_hover,
+				click,
+				inputs: 0,
+				close_settings,
 				requested: false,
 				screenshot: None,
 				writer: None,

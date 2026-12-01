@@ -3,6 +3,29 @@ use crate::shortcuts::{Intent, ShortcutView};
 use client_core::{Command, State};
 use model::{Shortcut, User};
 
+/// The conversation a user row belongs to. Plugin user actions receive it with the user, so
+/// a row outside the open conversation never reports that conversation's IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+	/// A row inside the open conversation, such as a message author or a member.
+	Open,
+	/// A row for a specific conversation, such as a sidebar DM or a voice channel.
+	Conversation(model::Id),
+	/// A row with no conversation, such as the friends list or your own account panel.
+	Nowhere,
+}
+
+impl Place {
+	/// The row's conversation, with `Open` resolved to the selected one.
+	fn channel(self, state: &State) -> Option<model::Id> {
+		match self {
+			Self::Open => state.selected,
+			Self::Conversation(id) => Some(id),
+			Self::Nowhere => None,
+		}
+	}
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum Action {
 	Note(User),
@@ -36,6 +59,12 @@ pub enum Action {
 		assigned: bool,
 	},
 	Shortcut(Intent),
+	/// Opens the timeout, kick or ban confirmation for a server member.
+	Moderate {
+		guild: model::Id,
+		user: User,
+		kind: crate::moderation::Kind,
+	},
 }
 impl std::fmt::Debug for Action {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,7 +79,8 @@ pub(super) fn prepare(action: Action, state: &mut State) -> Option<Command> {
 		| Action::Shortcut(_)
 		| Action::Mention(_)
 		| Action::Message(_)
-		| Action::StartCall(_) => None,
+		| Action::StartCall(_)
+		| Action::Moderate { .. } => None,
 		Action::AddFriend(user) => state.add_profile_friend(user.id),
 		Action::AcceptFriend(user) => state.resolve_friend_request(user, true),
 		Action::CloseDm(channel) => state.close_dm(channel),
@@ -112,14 +142,16 @@ pub(super) fn popup(response: &egui::Response, id: egui::Id) -> egui::Popup<'_> 
 	popup
 }
 
+/// Opens a user's context menu from `response`; `place` is the conversation of that row.
 pub(super) fn show(
 	response: &egui::Response,
 	state: &State,
 	user: &User,
+	place: Place,
 	profile: &mut crate::profiles::ProfileSession,
 	action: &mut Option<Action>,
 ) {
-	show_with_pin(response, state, user, profile, action, None);
+	show_with_pin(response, state, user, place, profile, action, None);
 }
 
 /// `view` is `Some` only where the row is a direct message, so Pin DM stays off member lists.
@@ -127,12 +159,13 @@ pub(super) fn show_with_pin(
 	response: &egui::Response,
 	state: &State,
 	user: &User,
+	place: Place,
 	profile: &mut crate::profiles::ProfileSession,
 	action: &mut Option<Action>,
 	view: Option<ShortcutView<'_>>,
 ) {
 	popup(response, egui::Popup::default_response_id(response))
-		.show(|ui| contents(ui, state, user, profile, action, view));
+		.show(|ui| contents(ui, state, user, place, profile, action, view));
 }
 
 const VOICE_AVAILABLE: &str = "user-menu-voice-available";
@@ -146,10 +179,13 @@ fn voice_available(ui: &egui::Ui) -> bool {
 	ui.data(|data| data.get_temp::<bool>(egui::Id::unique(VOICE_AVAILABLE))) == Some(true)
 }
 
+/// Fills a user's context menu, including plugin user actions for non-webhook users. On a
+/// one-to-one DM row, plugin channel actions for that DM are offered alongside them.
 pub(super) fn contents(
 	ui: &mut egui::Ui,
 	state: &State,
 	user: &User,
+	place: Place,
 	profile: &mut crate::profiles::ProfileSession,
 	action: &mut Option<Action>,
 	view: Option<ShortcutView<'_>>,
@@ -157,6 +193,23 @@ pub(super) fn contents(
 	let colors = crate::design::palette(ui);
 	ui.set_min_width(200.0);
 	ui.spacing_mut().button_padding = egui::vec2(8.0, 6.0);
+	if !user.webhook {
+		let channel = place.channel(state).and_then(|id| state.channel(id));
+		let mut targets = vec![extensions::MenuTarget::User {
+			user_id: user.id.to_string(),
+			guild_id: channel.and_then(|c| c.guild).map(|g| g.to_string()),
+			channel_id: channel.map(|c| c.id.to_string()),
+		}];
+		if let Place::Conversation(_) = place
+			&& let Some(dm) = channel.filter(|c| c.guild.is_none() && c.kind == 1)
+		{
+			targets.push(extensions::MenuTarget::Channel {
+				channel_id: dm.id.to_string(),
+				guild_id: None,
+			});
+		}
+		crate::extensions_ui::context_menu_targets(ui, &targets);
+	}
 	if ui
 		.button(crate::i18n::translate("user-menu-contents-profile"))
 		.clicked()
@@ -194,6 +247,11 @@ pub(super) fn contents(
 		}
 	}
 	if user.webhook || state.user.as_ref().is_some_and(|own| own.id == user.id) {
+		// A webhook's id is not a user id, so only the own account gets the copy row.
+		if !user.webhook {
+			ui.separator();
+			copy_ids(ui, state, user, place);
+		}
 		return;
 	}
 	let dm = state
@@ -394,6 +452,75 @@ pub(super) fn contents(
 		ui.close();
 	}
 	crate::profiles::report_button(ui, user);
+	// The row's own server: a DM or friends row never moderates in the selected server.
+	if let Some(guild) = place
+		.channel(state)
+		.and_then(|id| state.channel(id).and_then(|channel| channel.guild))
+	{
+		moderation_menu(ui, state, guild, user, action);
+	}
+	ui.separator();
+	copy_ids(ui, state, user, place);
+}
+
+/// Copies the user's ID and, on a one-to-one DM row, that DM's own channel ID.
+fn copy_ids(ui: &mut egui::Ui, state: &State, user: &User, place: Place) {
+	if ui
+		.button(crate::i18n::translate(
+			"server-admin-member-menu-copy-user-id",
+		))
+		.clicked()
+	{
+		ui.ctx().copy_text(user.id.to_string());
+		ui.close();
+	}
+	if let Place::Conversation(id) = place
+		&& state
+			.channel(id)
+			.is_some_and(|channel| channel.guild.is_none() && channel.kind == 1)
+		&& ui
+			.button(crate::i18n::translate(
+				"channel-menu-context-copy-channel-id",
+			))
+			.clicked()
+	{
+		ui.ctx().copy_text(id.to_string());
+		ui.close();
+	}
+}
+
+/// Timeout, kick and ban for a member of the selected server whom you may moderate.
+fn moderation_menu(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: model::Id,
+	user: &User,
+	action: &mut Option<Action>,
+) {
+	use crate::moderation::Kind;
+	let kinds: Vec<_> = [Kind::Timeout, Kind::Kick, Kind::Ban]
+		.into_iter()
+		.filter(|kind| state.server_admin_action_allowed(guild, &kind.action(user.id, 0)))
+		.collect();
+	if kinds.is_empty() {
+		return;
+	}
+	let danger = crate::design::palette(ui).danger;
+	ui.separator();
+	for kind in kinds {
+		let label = crate::i18n::translate_args(kind.menu_key(), &[("name", &user.name)]);
+		if ui
+			.button(egui::RichText::new(label).color(danger))
+			.clicked()
+		{
+			*action = Some(Action::Moderate {
+				guild,
+				user: user.clone(),
+				kind,
+			});
+			ui.close();
+		}
+	}
 }
 
 /// Toggles assignable server roles on a member shown in the selected channel's live list.
@@ -404,44 +531,62 @@ fn roles_menu(
 	user: model::Id,
 	action: &mut Option<Action>,
 ) {
-	let roles = state.member_menu_roles(guild, user);
-	if roles.is_empty() {
+	if state.member_menu_roles(guild, user).is_empty() {
 		return;
 	}
+	// Stays open while roles are toggled so several can be assigned in one go.
+	egui::containers::menu::SubMenuButton::new(crate::i18n::translate("user-menu-contents-roles"))
+		.config(
+			egui::containers::menu::MenuConfig::find(ui)
+				.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+		)
+		.ui(ui, |ui| {
+			if let Some(picked) = role_checkboxes(ui, state, guild, user) {
+				*action = Some(picked);
+			}
+		});
+}
+
+/// One checkbox per role the viewer may toggle on the member; returns the toggle picked
+/// this frame. Shared by the user menu and the profile card's add-role chip.
+pub(crate) fn role_checkboxes(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: model::Id,
+	user: model::Id,
+) -> Option<Action> {
 	let enabled = !state.server_admin.pending
 		&& !state.server_settings.saving
 		&& (state.demo
 			|| (state.gateway_connected
 				&& state.auth == client_core::auth::AuthState::Authenticated));
 	let text = crate::design::palette(ui).text;
-	ui.menu_button(crate::i18n::translate("user-menu-contents-roles"), |ui| {
-		ui.set_min_width(180.0);
-		let background = ui.visuals().window_fill;
-		egui::ScrollArea::vertical()
-			.max_height(320.0)
-			.show(ui, |ui| {
-				for (role, assigned) in roles {
-					let mut checked = assigned;
-					let mut name = egui::RichText::new(&role.name);
-					if role.color != 0 {
-						name = name
-							.color(crate::design::role_name_color(role.color, background, text));
-					}
-					if ui
-						.add_enabled(enabled, egui::Checkbox::new(&mut checked, name))
-						.clicked()
-					{
-						*action = Some(Action::SetRole {
-							guild,
-							user,
-							role: role.id,
-							assigned: !assigned,
-						});
-						ui.close();
-					}
+	let mut picked = None;
+	ui.set_min_width(180.0);
+	let background = ui.visuals().window_fill;
+	egui::ScrollArea::vertical()
+		.max_height(320.0)
+		.show(ui, |ui| {
+			for (role, assigned) in state.member_menu_roles(guild, user) {
+				let mut checked = assigned;
+				let mut name = egui::RichText::new(&role.name);
+				if role.color != 0 {
+					name = name.color(crate::design::role_name_color(role.color, background, text));
 				}
-			});
-	});
+				if ui
+					.add_enabled(enabled, egui::Checkbox::new(&mut checked, name))
+					.clicked()
+				{
+					picked = Some(Action::SetRole {
+						guild,
+						user,
+						role: role.id,
+						assigned: !assigned,
+					});
+				}
+			}
+		});
+	picked
 }
 
 #[cfg(test)]
@@ -487,7 +632,7 @@ mod tests {
 			},
 			|ui| {
 				let row = ui.button(&user.name);
-				show(&row, state, user, profile, action);
+				show(&row, state, user, Place::Open, profile, action);
 				response = Some(row);
 			},
 		);
@@ -507,10 +652,14 @@ mod tests {
 	}
 
 	fn menu_labels(state: &State, user: &User) -> Vec<String> {
+		labels_at(state, user, Place::Open)
+	}
+
+	fn labels_at(state: &State, user: &User, place: Place) -> Vec<String> {
 		let ctx = egui::Context::default();
 		let (mut profile, mut action) = (crate::profiles::ProfileSession::default(), None);
 		let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-			contents(ui, state, user, &mut profile, &mut action, None);
+			contents(ui, state, user, place, &mut profile, &mut action, None);
 		});
 		let mut text = vec![];
 		for shape in &output.shapes {
@@ -734,6 +883,26 @@ mod tests {
 	}
 
 	#[test]
+	fn moderation_rows_follow_the_clicked_rows_server_not_the_selected_one() {
+		let (state, mika) = crate::moderation::tests::owned_server_with_member();
+		let rows = |place| {
+			labels_at(&state, &mika, place)
+				.iter()
+				.filter(|label| label.starts_with("Ban "))
+				.count()
+		};
+		assert_eq!(rows(Place::Open), 1, "a member row of the open server");
+		let dm = state
+			.channels
+			.iter()
+			.find(|channel| channel.guild.is_none() && channel.kind == 1)
+			.unwrap()
+			.id;
+		assert_eq!(rows(Place::Conversation(dm)), 0, "a DM row");
+		assert_eq!(rows(Place::Nowhere), 0, "a row with no conversation");
+	}
+
+	#[test]
 	fn friend_menu_excludes_add_friend_and_self_or_webhook_excludes_contact_actions() {
 		for light in [false, true] {
 			let state = test_support::demo_state();
@@ -770,6 +939,7 @@ mod tests {
 			let mut view = crate::MessagingUi::default();
 			let mut state = test_support::demo_state();
 			let selected = state.selected;
+			let copied = std::cell::RefCell::new(Vec::<String>::new());
 			let render = |view: &mut crate::MessagingUi, state: &mut State, events| {
 				let mut commands = vec![];
 				let mut output = ctx.run_ui(
@@ -791,6 +961,11 @@ mod tests {
 					},
 				);
 				output.textures_delta.clear();
+				for command in &output.platform_output.commands {
+					if let egui::OutputCommand::CopyText(value) = command {
+						copied.borrow_mut().push(value.clone());
+					}
+				}
 				let mut text = vec![];
 				for shape in output.shapes {
 					labels(&shape.shape, &mut text);
@@ -809,6 +984,34 @@ mod tests {
 			} else {
 				name.center()
 			};
+			let dm_user = state.channel(model::Id(22)).unwrap().recipients[0].id;
+			// A DM row copies the DM's own channel ID next to the user's ID, never the open chat.
+			for (label, expected) in [
+				("Copy Channel ID", model::Id(22)),
+				("Copy User ID", dm_user),
+			] {
+				for pressed in [true, false] {
+					render(
+						&mut view,
+						&mut state,
+						pointer(pos, PointerButton::Secondary, pressed),
+					);
+				}
+				let (_, text) = render(&mut view, &mut state, vec![]);
+				let at = text.iter().find(|(s, _)| s == label).unwrap().1.center();
+				for pressed in [true, false] {
+					render(
+						&mut view,
+						&mut state,
+						pointer(at, PointerButton::Primary, pressed),
+					);
+				}
+				assert_eq!(
+					copied.borrow_mut().drain(..).collect::<Vec<_>>(),
+					[expected.to_string()]
+				);
+				render(&mut view, &mut state, vec![]);
+			}
 			for pressed in [true, false] {
 				let (commands, _) = render(
 					&mut view,
@@ -853,5 +1056,172 @@ mod tests {
 			);
 			assert!(render(&mut view, &mut state, vec![]).0.is_empty());
 		}
+	}
+
+	/// An owned server whose member Mika holds no roles, with Guest and Member assignable.
+	fn assignable_roles() -> (State, User) {
+		let (mut state, mika) = crate::moderation::tests::owned_server_with_member();
+		state.demo = true;
+		let mut snapshot = test_support::permission_snapshot(&state);
+		let guild = snapshot
+			.guilds
+			.iter_mut()
+			.find(|guild| guild.id == model::Id(10))
+			.unwrap();
+		let role = |id, position, name: &str| model::permissions::Role {
+			id: model::Id(id),
+			bits: 0,
+			name: name.into(),
+			color: 0,
+			secondary_color: None,
+			tertiary_color: None,
+			position,
+			hoist: false,
+			managed: false,
+		};
+		let mut roles = guild.roles.clone().unwrap_or_default();
+		roles.extend([role(101, 1, "Guest"), role(102, 2, "Member")]);
+		guild.roles = Some(roles);
+		// The snapshot is rebuilt from the demo, so ownership is set again here.
+		guild.owner = state.user.as_ref().map(|own| own.id);
+		// A permission snapshot resets the live member list, so restore Mika's row after it.
+		let members = state.members.take();
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::Permissions(client_core::permissions::Event::Snapshot(
+				snapshot,
+			)),
+		});
+		state.members = members;
+		(state, mika)
+	}
+
+	/// Toggles Guest then Member, checking the menu stays open between them, then clicks
+	/// outside and checks it closed. `draw` renders one frame and returns its labels.
+	fn toggle_two_roles_then_click_outside(
+		mut draw: impl FnMut(Vec<Event>, &mut Option<Action>) -> Vec<(String, Rect)>,
+	) {
+		let mut picked = vec![];
+		for name in ["Guest", "Member"] {
+			let text = draw(vec![], &mut None);
+			let (_, rect) = text
+				.iter()
+				.find(|(text, _)| text == name)
+				.unwrap_or_else(|| panic!("{name} is not shown: {text:?}"));
+			let mut action = None;
+			for pressed in [true, false] {
+				draw(
+					pointer(rect.center(), PointerButton::Primary, pressed),
+					&mut action,
+				);
+			}
+			picked.push(action);
+		}
+		let set = |role| {
+			Some(Action::SetRole {
+				guild: model::Id(10),
+				user: model::Id(77),
+				role: model::Id(role),
+				assigned: true,
+			})
+		};
+		assert!(
+			picked == [set(101), set(102)],
+			"each toggle returns its own SetRole"
+		);
+		for pressed in [true, false] {
+			draw(
+				pointer(Pos2::new(310.0, 410.0), PointerButton::Primary, pressed),
+				&mut None,
+			);
+		}
+		let text = draw(vec![], &mut None);
+		assert!(
+			!text.iter().any(|(text, _)| text == "Guest"),
+			"an outside click closes the roles menu: {text:?}"
+		);
+	}
+
+	#[test]
+	fn roles_submenu_stays_open_across_toggles_and_closes_on_outside_click() {
+		let (state, mika) = assignable_roles();
+		let ctx = egui::Context::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let (row, _) = frame(&ctx, &state, &mika, vec![], &mut profile, &mut None);
+		for pressed in [true, false] {
+			frame(
+				&ctx,
+				&state,
+				&mika,
+				pointer(row.rect.center(), PointerButton::Secondary, pressed),
+				&mut profile,
+				&mut None,
+			);
+		}
+		let (_, text) = frame(&ctx, &state, &mika, vec![], &mut profile, &mut None);
+		let (_, roles) = text.iter().find(|(text, _)| text == "Roles").unwrap();
+		for pressed in [true, false] {
+			frame(
+				&ctx,
+				&state,
+				&mika,
+				pointer(roles.center(), PointerButton::Primary, pressed),
+				&mut profile,
+				&mut None,
+			);
+		}
+		toggle_two_roles_then_click_outside(|events, action| {
+			frame(&ctx, &state, &mika, events, &mut profile, action).1
+		});
+	}
+
+	#[test]
+	fn profile_add_role_popup_stays_open_across_toggles_and_closes_on_outside_click() {
+		let (state, mika) = assignable_roles();
+		let member = model::GuildProfile {
+			guild: model::Id(10),
+			roles: vec![],
+			nick: None,
+			avatar: None,
+			banner: None,
+			bio: String::new(),
+			pronouns: String::new(),
+			joined_at: None,
+		};
+		let ctx = egui::Context::default();
+		let chip = std::cell::Cell::new(Pos2::ZERO);
+		let draw = |events, action: &mut Option<Action>| {
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 420.0))),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					// With no roles held, the add chip is the first item.
+					chip.set(ui.cursor().min + egui::vec2(12.0, 8.0));
+					let theme = crate::profiles::Theme::new(&crate::design::palette(ui), None);
+					if let Some(picked) =
+						crate::profiles::role_chips(ui, &theme, &state, mika.id, &member)
+					{
+						*action = Some(picked);
+					}
+				},
+			);
+			output.textures_delta.clear();
+			let mut text = vec![];
+			for shape in output.shapes {
+				labels(&shape.shape, &mut text);
+			}
+			text
+		};
+		draw(vec![], &mut None);
+		for pressed in [true, false] {
+			draw(
+				pointer(chip.get(), PointerButton::Primary, pressed),
+				&mut None,
+			);
+		}
+		toggle_two_roles_then_click_outside(draw);
 	}
 }

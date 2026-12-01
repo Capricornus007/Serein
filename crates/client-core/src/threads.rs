@@ -133,6 +133,15 @@ impl State {
 			}) {
 				continue;
 			}
+			// The forum page in flight is older than this pin, so it must not overwrite it.
+			if change.pinned.is_some()
+				&& self.posts.loading
+				&& self.posts.parent.is_some()
+				&& self.channel(change.id).and_then(|thread| thread.parent_id) == self.posts.parent
+				&& self.posts.pin_updates.len() < model::forum::MAX_POSTS
+			{
+				self.posts.pin_updates.insert(change.id);
+			}
 			self.thread_info
 				.entry(change.id)
 				.or_default()
@@ -254,6 +263,8 @@ mod tests {
 	#[test]
 	fn thread_snapshots_preserve_other_scopes_and_cancel_removed_history() {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(id),
 			guild: Some(Id(guild)),
 			parent_id: parent_id.map(Id),
@@ -269,6 +280,7 @@ mod tests {
 		};
 		let mut state = State {
 			user: Some(User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(9),
@@ -280,6 +292,7 @@ mod tests {
 			}),
 			guilds: vec![
 				Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					emojis: None,
@@ -288,6 +301,7 @@ mod tests {
 					icon: None,
 				},
 				Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					emojis: None,
@@ -393,6 +407,7 @@ mod tests {
 			id: Id(500),
 			channel: Id(100),
 			author: User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(9),
@@ -419,6 +434,7 @@ mod tests {
 			reply_deleted: false,
 			interaction: None,
 			forwarded: false,
+			forward_origin: None,
 			unsupported: false,
 			components: vec![],
 			application_id: None,
@@ -517,6 +533,8 @@ mod tests {
 	#[test]
 	fn invalid_thread_snapshots_leave_navigation_and_drafts_unchanged() {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(id),
 			guild: Some(Id(guild)),
 			parent_id: parent_id.map(Id),
@@ -564,6 +582,7 @@ mod tests {
 		] {
 			let mut state = State {
 				guilds: vec![Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					emojis: None,
@@ -615,6 +634,7 @@ mod tests {
 				guilds: [1, 2]
 					.into_iter()
 					.map(|id| Guild {
+						banner: None,
 						default_message_notifications: None,
 						stickers: None,
 						id: Id(id),

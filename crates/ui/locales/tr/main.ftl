@@ -51,8 +51,10 @@ general-start-minimized = Küçültülmüş başlangıç
 general-start-minimized-description = Arka planda başlayın, yolunuzdan çekilin.
 general-startup-unavailable = Otomatik başlatma Windows ve macOS'ta mevcuttur.
 general-window = Pencere
-general-hide-decorations = Pencere dekorasyonlarını gizle
-general-hide-decorations-description = Sistem başlık çubuğunu ve kenarlıklarını kaldırın. Serein'i taşımak, yeniden boyutlandırmak veya kapatmak için pencere yöneticinizi kullanın.
+general-hide-decorations = Başlık çubuğu yok
+general-hide-decorations-description = Döşemeli pencere yöneticileri için: Serein'in kendi başlık çubuğu dahil tüm başlık çubuklarını ve kenarlıkları kaldırır. Serein'i taşımak, yeniden boyutlandırmak veya kapatmak için pencere yöneticinizi kullanın.
+general-custom-title-bar = Özel başlık çubuğu
+general-custom-title-bar-description = Sistem başlık çubuğunu Serein'in GTK 4 tarzındaki kendi başlık çubuğuyla değiştirir.
 general-hide-title-bar = Serein başlık çubuğunu gizle
 general-hide-title-bar-description = Bunun yerine sistem başlık çubuğunu ve pencere düğmelerini kullanın.
 general-keep-menu-bar = Serein'i menü çubuğunda tutun
@@ -65,6 +67,13 @@ general-graphics = Grafik
 general-render-with = Şununla oluştur:
 general-gpu-restart = Serein'in bir sonraki başlangıcında etkili olur.
 general-gpu-current-prefix = Şu anda çizim yapıyorum
+general-steady-refresh-rate = Sabit yenileme hızı
+general-steady-refresh-rate-description = Serein etkin pencereyken ekranın yenileme hızında çizer; böylece değişken yenileme hızlı (VRR, G-SYNC, FreeSync) ekranlar titremek yerine tek bir hızda kalabilir. Daha fazla güç tüketir.
+steady-refresh-prompt-title = G-SYNC ekran algılandı
+steady-refresh-prompt-body = Serein yalnızca bir şey değiştiğinde yeniden çizer; bu da Serein etkin pencereyken G-SYNC ekranın titremesine yol açabilir. Sabit yenileme hızı, ekranın yenileme hızında çizerek bunu önler ancak daha fazla güç tüketir. Açılsın mı?
+steady-refresh-prompt-turn-on = Aç
+steady-refresh-prompt-keep-off = Hayır, teşekkürler
+steady-refresh-prompt-settings = Bunu daha sonra ayarlarda { $page } > { $group } bölümünden değiştirebilirsiniz.
 gpu-automatic = Otomatik
 gpu-high-performance = Yüksek performans
 gpu-power-saving = Güç tasarrufu
@@ -83,6 +92,10 @@ your-account = Hesabınız
 reconnecting = Yeniden bağlanılıyor…
 hide-chat = Sohbeti gizle
 show-chat = Sohbeti göster
+settings-text-sizes = Metin boyutu
+settings-text-size-chat = Sohbet mesajları
+settings-text-size-channels = Kanal listesi
+settings-text-size-members = Üye listesi
 search-conversation = Bu görüşmeyi arayın
 show-member-list = Üye listesini göster
 pinned-messages = Sabitlenmiş mesajlar
@@ -303,7 +316,14 @@ attachments-media-menu-unavailable-for-synthetic-attachments = Sentetik ataşman
 # Context: open_original
 attachments-open-original-open-original = Orijinali aç…
 # Context: pending_card
+attachments-mark-spoiler = Eki spoiler olarak işaretle
+attachments-remove-spoiler = Spoiler işaretini kaldır
+attachments-spoiler-label = Spoiler
 attachments-pending-card-remove-attachment = Eki kaldır
+# Context: pending_viewer
+attachments-pending-viewer-full-size-unavailable = Tam boyutlu önizleme kullanılamıyor
+attachments-pending-viewer-loading = Tam boyutlu resim yükleniyor…
+attachments-pending-viewer-close = Kapat (Esc)
 attachments-loading-card-preparing = Hazırlanıyor…
 # Context: show_status
 attachments-show-status-cancel-download = İndirmeyi iptal et
@@ -399,6 +419,15 @@ message-request-title = Mesaj isteği
 ## crates/ui/src/channel_menu.rs
 # Context: context
 channel-menu-context-add-to-favorites = Favorilere Ekle
+channel-menu-context-remove-from-channel-list = Kanal Listesinden Kaldır
+channel-menu-context-add-to-channel-list = Kanal Listesine Ekle
+channel-browser-title = Kanallara Göz At
+channel-browser-subtitle = Kanal listende hangi kanalların görüneceğini seç.
+channel-browser-show-all-channels = Tüm Kanalları Göster
+channel-browser-search = Kanallarda ara
+channel-browser-follow-category = Kategoriyi takip et
+channel-browser-saving = Kaydediliyor…
+channel-browser-unavailable = Kanal listesi ayarları şu anda kullanılamıyor.
 # Context: context
 channel-menu-context-copy-channel-id = Kanal Kimliğini Kopyala
 # Context: context
@@ -876,6 +905,8 @@ emoji-picker-search-emoji = Mükemmel emojiyi bulun
 # Context: popup
 emoji-picker-search-emoji-label = Emojiyi ada göre ara
 # Context: popup
+emoji-picker-search-favorites = Favorilerde ara
+emoji-picker-search-favorites-label = Favori GIF'lerde ara
 emoji-picker-search-gifs-label = KLIPY'de GIF arayın
 # Context: popup
 emoji-picker-search-klipy = KLIPY'de ara
@@ -1638,22 +1669,14 @@ main-restoring-screen-use-a-different-account = Farklı bir hesap kullanın
 main-restoring-screen-welcome-back = tekrar hoşgeldiniz
 # Context: sign_in_accounts
 main-sign-in-accounts-saved-accounts = Kayıtlı hesaplar
-# Context: sign_in_consent
-main-sign-in-consent-i-own-this-account-and-authorize-this-session = Bu hesabın sahibiyim ve bu oturuma izin veriyorum.
-# Context: sign_in_consent
-main-sign-in-consent-passwords-and-2fa-stay-on-discord-s-own-login-page = Şifreler ve 2FA, Discord'un kendi giriş sayfasında kalır; İşletim sisteminizin kimlik bilgileri deposunda yalnızca oturum belirteci tutulur.
 # Context: sign_in_disclosures
 main-sign-in-disclosures-about-serein = Serein hakkında
 # Context: sign_in_disclosures
 main-sign-in-disclosures-connect-with-this-token = Bu jetonla bağlanın
 # Context: sign_in_disclosures
-main-sign-in-disclosures-for-owners-who-already-hold-a-valid-discord-session-token = Halihazırda geçerli bir Discord oturum jetonuna sahip olan sahipler için (örneğin oturum açılmış başka bir Serein kurulumundan). Şifreler ve 2FA burada asla kullanılmaz; bu, Discord'un barındırılan giriş sayfasını tamamen atlar.
-# Context: sign_in_disclosures
 main-sign-in-disclosures-forget-saved-login = Kayıtlı girişi unut
 # Context: sign_in_disclosures
 main-sign-in-disclosures-session-token = Oturum jetonu
-# Context: sign_in_disclosures
-main-sign-in-disclosures-sign-in-with-a-session-token = Oturum jetonuyla oturum açın
 # Context: sign_in_header
 main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = Kayıtlı bir hesapla devam edin veya başka bir hesapla oturum açın.
 # Context: sign_in_header
@@ -1687,6 +1710,8 @@ markdown-confirm-external-link-cancel = İptal etmek
 markdown-confirm-external-link-open-external-link = Harici bağlantı açılsın mı?
 # Context: confirm_external_link
 markdown-confirm-external-link-open-in-browser = Tarayıcıda Aç
+# Context: confirm_external_link
+markdown-confirm-external-link-only-the-start-fits = Bağlantıya bu mesajın yalnızca başı sığıyor; geri kalanı gönderilmez. Bu hedef varsayılan tarayıcınızda açılır.
 # Context: confirm_external_link
 markdown-confirm-external-link-this-destination-opens-in-your-default-browser = Bu hedef varsayılan tarayıcınızda açılır.
 # Context: show_emoji
@@ -2066,8 +2091,6 @@ profile-edit-show-you-have-unsaved-changes = Kaydedilmemiş değişiklikleriniz 
 profiles-activity-card-activity-options = Etkinlik seçenekleri
 # Context: activity_card
 profiles-activity-card-copy-activity = Etkinliği kopyala
-# Context: activity_card
-profiles-activity-card-listening-to-spotify = Spotify'ı dinlemek
 # Context: activity_row
 profiles-activity-row-show = Göstermek
 # Context: activity_verb
@@ -2122,6 +2145,7 @@ profiles-more-menu-unblock = Engellemeyi kaldır
 profiles-more-menu-unmute = Sesini açmak
 # Context: role_chips
 profiles-role-chips-show-remaining-roles = Kalan rolleri göster
+profiles-role-chips-add-role = Rol ekle
 # Context: server_tag
 profiles-server-tag-server = sunucu
 # Context: server_tag
@@ -2255,6 +2279,12 @@ screen-body-include-the-pointer-in-the-shared-video = İşaretçiyi paylaşılan
 # Context: body
 screen-body-quality = Kalite
 # Context: body
+screen-body-source = Kaynak
+# Context: body
+screen-preview-paused-title = Yayınınız hâlâ devam ediyor!
+# Context: body
+screen-preview-paused-body = Kaynaklarınızı korumak için bu önizlemeyi duraklattık.
+# Context: body
 screen-body-quality-selection-does-not-require-nitro = Kaliteli seçim Nitro gerektirmez.
 # Context: body
 screen-body-refresh = Yenile
@@ -2266,6 +2296,8 @@ screen-body-send-what-your-mac-plays-along-with-the-screen-serein = Mac'inizin o
 screen-body-share-sound-from-other-apps-even-when-sharing-one-window = Bir pencereyi paylaşırken bile diğer uygulamalardaki sesi paylaşın. Serein'in kendi sesi dışarıda bırakıldı.
 # Context: body
 screen-body-share-system-audio = Sistem sesini paylaş
+# Context: body
+screen-body-share-the-shared-apps-sound-or-other-apps-for-a-screen = Paylaşılan uygulamanın sesini veya ekran paylaşırken diğer tüm uygulamaların sesini paylaşın. Serein'in kendi sesi dahil edilmez.
 # Context: body
 screen-body-show-cursor = İmleci göster
 # Context: body
@@ -2396,8 +2428,6 @@ search-pane-close = Kapat
 search-pane-hide-matching-text-highlight = Eşleşen metin vurgusunu gizle
 # Context: pane
 search-pane-indexing-is-incomplete-results-may-be-missing = Dizin oluşturma tamamlanmadı; sonuçlar eksik olabilir.
-# Context: pane
-search-pane-looking-for-matching-messages = Eşleşen mesajlar aranıyor.
 # Context: pane
 search-pane-messages-are-unavailable-while-disconnected-or-without-channel-access = Bağlantı kesildiğinde veya kanal erişimi olmadığında mesajlar kullanılamaz.
 # Context: pane
@@ -3004,6 +3034,7 @@ server-menu-header-reconnect-to-manage-this-server = Bu sunucuyu yönetmek için
 server-menu-header-server-menu = Sunucu menüsü
 # Context: leave_item
 server-menu-leave-item-leave-server = Sunucudan ayrıl
+server-menu-copy-id-item-copy-server-id = Sunucu Kimliğini Kopyala
 # Context: read_item
 server-menu-read-item-mark-as-read = Okundu Olarak İşaretle
 # Context: all_read_item
@@ -3083,6 +3114,7 @@ server-roles-list-default-permissions-everyone-applies-to-all-server-members = V
     @everyon · tüm sunucu üyeleri için geçerlidir
 # Context: list
 server-roles-list-delete-role = Rolü Sil
+server-roles-list-copy-role-id = Rol Kimliğini Kopyala
 # Context: list
 server-roles-list-edit-role = Rolü düzenle
 # Context: list
@@ -3455,12 +3487,6 @@ settings-activity-reading-programs = Çalışan programlar okunuyor…
 settings-activity-no-matching-programs = Eşleşen çalışan program yok.
 # Context: activity_settings
 settings-activity-add-game = Oyun Ekle
-# Context: appearance_menu
-settings-appearance-menu-display = Görüntülemek
-# Context: appearance_menu
-settings-appearance-menu-mode = Mod
-# Context: appearance_menu
-settings-appearance-menu-theme = Tema
 # Context: appearance_settings
 settings-appearance-settings-accent = Aksan
 # Context: appearance_settings
@@ -3585,6 +3611,8 @@ slash-commands-composer-choose-a-different-command = farklı bir komut seç
 slash-commands-composer-command-unavailable-your-arguments-are-kept = Komut kullanılamıyor. Argümanlarınız saklıdır.
 # Context: footer
 slash-commands-footer-refresh-application-commands = Uygulama komutlarını yenile
+# Context: list
+slash-commands-list-loading-application-commands = Uygulama komutları yükleniyor…
 
 ## crates/ui/src/stickers.rs
 # Context: message
@@ -3857,6 +3885,10 @@ timeline-message-actions-delete-message = Mesajı sil…
 timeline-message-actions-edit-message = Mesajı düzenle
 # Context: message_actions
 timeline-message-actions-extensions = Uzantılar
+# Context: menu
+extensions-ui-menu-group-user = Kullanıcı
+# Context: menu
+extensions-ui-menu-group-conversation = Sohbet
 # Context: message_actions
 timeline-message-actions-forward = İlet
 # Context: message_actions
@@ -3902,6 +3934,8 @@ timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again =
 timeline-show-with-scroll-loading-messages = Mesajlar yükleniyor…
 # Context: show_with_scroll
 timeline-show-with-scroll-message-deleted = Mesaj silindi
+# Context: show_with_scroll
+timeline-show-with-scroll-message-blocked = Engellenen mesaj
 # Context: show_with_scroll
 timeline-show-with-scroll-message-history-is-unavailable-with-current-permission-information = Mesaj geçmişi mevcut izin bilgileriyle kullanılamaz.
 # Context: show_with_scroll
@@ -4074,6 +4108,10 @@ verification-show-one-quick-check = Hızlı bir kontrol
 verification-show-verification-required = Doğrulama gerekli
 # Context: show
 verification-show-verify = Doğrulamak
+# Context: show
+verification-show-safer-in-the-official-discord-app = Bu doğrulamayı resmi Discord uygulamasında tamamlamak daha güvenlidir. Serein'de çözülen bir doğrulamadan sonra Discord, yeni hesaplardan telefon numarası doğrulaması isteyebilir.
+# Context: show
+verification-show-open-discord = Discord'u aç
 
 ## crates/ui/src/video.rs
 # Context: show_player
@@ -4130,8 +4168,6 @@ voice-device-combo-device-unavailable = Cihaz kullanılamıyor
 voice-device-default = Sistem varsayılanı
 # Context: frame
 voice-frame-open-voice = Sesi aç
-# Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = %100 orijinal seviyedir. Daha yüksek seviyeler bozulabilir.
 # Context: labels
 voice-labels-choose-camera = Kamera seç
 # Context: live_badge
@@ -4233,12 +4269,6 @@ voice-voice-participant-muted-by-server = Sunucu tarafından sessize alındı
 # Context: voice_participant
 voice-voice-participant-muted-for-you-on-this-device = Bu cihazda sizin için sessize alındı
 # Context: voice_popup_content
-voice-voice-popup-content-choose-an-algorithm-in-all-voice-settings = Tüm ses ayarlarında bir algoritma seçin.
-# Context: voice_popup_content
-voice-voice-popup-content-deafen-turns-off-incoming-audio-and-mutes-your-microphone-with = Deafen gelen sesi kapatır ve onunla mikrofonunuzun sesini kapatır.
-# Context: voice_popup_content
-voice-voice-popup-content-hold-your-configured-shortcut-when-you-want-to-speak = Konuşmak istediğinizde yapılandırılmış kısayolunuzu basılı tutun.
-# Context: voice_popup_content
 voice-voice-popup-content-install-a-voice-enabled-build-to-use-these-controls = Bu kontrolleri kullanmak için ses özellikli bir yapı yükleyin.
 # Context: voice_popup_content
 voice-voice-popup-content-microphone = Mikrofon
@@ -4286,6 +4316,10 @@ voice-voice-processing-controls-only-transmit-sound-above-this-level-lower-value
 voice-voice-processing-controls-open-microphone-mute-and-push-to-talk-still-apply = Mikrofonu açın. Sessize alma ve bas-konuş hâlâ geçerlidir.
 # Context: voice_processing_controls
 voice-voice-processing-controls-push-to-talk = Konuşmak için bas
+# Context: voice_processing_controls
+voice-voice-processing-controls-confirm-before-switching-calls = Arama değiştirmeden önce onay iste
+# Context: voice_processing_controls
+voice-voice-processing-controls-ask-before-leaving-your-current-call-to-join-another = Başka bir aramaya katılmak için mevcut aramadan ayrılmadan önce sor.
 # Context: voice_processing_controls
 voice-voice-processing-controls-reduce-speaker-audio-picked-up-by-your-microphone = Mikrofonunuzun aldığı hoparlör sesini azaltın.
 # Context: voice_processing_controls
@@ -4493,6 +4527,8 @@ voice-recipient-not-in-call = Aramada değil
 
 reconnect-now = Şimdi yeniden bağlan
 
+message-preview-limit = Bu mesaj, yerel metin düzeni sınırını aşıyor.
+
 voice-call-moved-to-another-client = Bu cihazın arama oturumu değiştirildi
 
 server-settings-page-safety = Güvenlik Kurulumu
@@ -4588,6 +4624,11 @@ profiles-board-empty = No games on this board yet.
 profiles-board-show-more = Show more
 profiles-board-show-less = Show less
 profiles-activity-empty = Paylaşılan etkinlik yok.
+profiles-in-voice-server = { $server } sunucusunda
+profiles-in-voice-join = Katıl
+profiles-in-voice-joined = Zaten bu ses kanalındasınız.
+profiles-in-voice-failed = Önce başarısız aramayı kapatın, sonra yeniden katılın.
+profiles-in-voice-unavailable = Şu anda bu ses kanalına katılamazsınız.
 profiles-mutuals-empty = Nothing to show here.
 
 reading-double-click-reaction = Double-click reaction
@@ -4854,6 +4895,7 @@ profiles-status-clear = Durumu temizle
 send-throttled-title = Hop, biraz yavaş!
 send-throttled-body = Mesajları çok hızlı gönderiyorsun!
 send-throttled-dismiss = Tamam, yavaşlıyorum
+slowmode-enabled = Yavaş mod etkin
 profiles-private-profile = Gizli Profil
 profiles-private-notice = { $name } adlı kullanıcının profili gizli, bu yüzden bazı bilgiler saklı. Daha fazlasını görmek için arkadaş olarak ekle.
 settings-cosmetics-name-styles = Ad stilleri
@@ -4872,3 +4914,42 @@ new-message-hint = Bir doğrudan mesaj veya grup başlatmak için arkadaş ekley
 new-message-no-people-found = Bu aramayla eşleşen kimse yok.
 new-message-create = Mesaj Oluştur
 new-message-cancel = İptal
+# Context: moderation
+moderation-menu-timeout = { $name } için zaman aşımı
+# Context: moderation
+moderation-menu-kick = { $name } kullanıcısını at
+# Context: moderation
+moderation-menu-ban = { $name } kullanıcısını yasakla
+# Context: moderation
+moderation-timeout-detail = Zaman aşımı bitene kadar mesaj gönderemez, tepki ekleyemez ve ses kanallarına katılamaz.
+# Context: moderation
+moderation-kick-detail = Yeni bir davetle tekrar katılabilir.
+# Context: moderation
+moderation-ban-detail = Yasak kaldırılana kadar tekrar katılamaz.
+# Context: moderation
+moderation-duration-60-seconds = 60 saniye
+# Context: moderation
+moderation-remove-timeout = Zaman aşımını kaldır
+# Context: moderation
+moderation-delete-history = Mesaj geçmişini sil
+# Context: moderation
+moderation-delete-none = Hiçbirini silme
+# Context: moderation
+moderation-delete-hour = Son bir saat
+# Context: moderation
+moderation-delete-day = Son 24 saat
+# Context: moderation
+moderation-delete-week = Son 7 gün
+# Context: moderation
+moderation-confirm-timeout = Zaman aşımı
+# Context: moderation
+moderation-confirm-ban = Yasakla
+
+## crates/ui/src/interface_ui.rs
+# Context: interface_tree
+interface-ui-empty = Bu eklentinin henüz gösterecek bir şeyi yok.
+
+group-add-title = DM'e arkadaş ekle
+group-add-subtitle = Bu gruba eklemek için bir arkadaş seç.
+group-add-full = Bu grup 10 kişilik sınıra ulaştı.
+group-add-confirm = Arkadaş Ekle

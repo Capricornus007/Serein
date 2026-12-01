@@ -32,6 +32,7 @@ pub struct Menu {
 	follow: bool,
 	/// Leave custom emoji that need Nitro out of `:` suggestions.
 	pub hide_nitro_emojis: bool,
+	pub editing: bool,
 }
 pub struct Pick {
 	range: Range<usize>,
@@ -47,6 +48,13 @@ enum Kind {
 #[derive(Clone, PartialEq, Eq)]
 enum Candidate {
 	GameSearch,
+	Silent,
+	Time,
+	Timestamp {
+		token: String,
+		expected: String,
+		fingerprint: u64,
+	},
 	Game(model::GameMention),
 	Role {
 		id: Id,
@@ -85,7 +93,10 @@ impl Candidate {
 	fn id(&self) -> Id {
 		match self {
 			Candidate::Game(game) => game.id,
-			Candidate::GameSearch => Id(0),
+			Candidate::GameSearch
+			| Candidate::Silent
+			| Candidate::Time
+			| Candidate::Timestamp { .. } => Id(0),
 			Candidate::User { user, .. } => user.id,
 			Candidate::Role { id, .. }
 			| Candidate::Channel { id, .. }
@@ -96,6 +107,9 @@ impl Candidate {
 	fn token(&self) -> String {
 		match self {
 			Candidate::GameSearch => "@game ".into(),
+			Candidate::Silent => "@silent ".into(),
+			Candidate::Time => "@time".into(),
+			Candidate::Timestamp { token, .. } => format!("{token} "),
 			Candidate::Game(game) => format!("<@${}> ", game.id),
 			Candidate::Role { id, .. } => format!("<@&{id}> "),
 			Candidate::User { user, .. } => user_mention_token(user.id),
@@ -125,6 +139,26 @@ impl Candidate {
 		}
 	}
 }
+impl Pick {
+	pub(crate) fn time_range(&self) -> Option<Range<usize>> {
+		matches!(self.candidate, Candidate::Time).then(|| self.range.clone())
+	}
+	pub(crate) fn timestamp(
+		range: Range<usize>,
+		expected: String,
+		fingerprint: u64,
+		token: String,
+	) -> Self {
+		Self {
+			range,
+			candidate: Candidate::Timestamp {
+				token,
+				expected,
+				fingerprint,
+			},
+		}
+	}
+}
 pub fn known_roles(state: &State, channel: Id) -> &[model::permissions::Role] {
 	state
 		.channel(channel)
@@ -133,19 +167,38 @@ pub fn known_roles(state: &State, channel: Id) -> &[model::permissions::Role] {
 		.unwrap_or(&[])
 }
 pub fn known_users(state: &State, channel: Id) -> Vec<User> {
+	known_users_with_search(state, channel, searched_members(state, channel, None))
+}
+
+pub(super) fn searched_members<'a>(
+	state: &'a State,
+	channel: Id,
+	query: Option<&str>,
+) -> &'a [model::Member] {
+	let search = &state.member_search[0];
+	if search.request.as_ref().is_some_and(|request| {
+		request.channel == channel && query.is_none_or(|query| request.query == query)
+	}) && state.can_view(channel)
+	{
+		&search.rows
+	} else {
+		&[]
+	}
+}
+
+pub(super) fn known_users_with_search(
+	state: &State,
+	channel: Id,
+	searched: &[model::Member],
+) -> Vec<User> {
 	let mut users = Vec::new();
 	let mut add = |user: &User| {
 		if users.len() < 256 && !users.iter().any(|u: &User| u.id == user.id) {
 			users.push(user.clone());
 		}
 	};
-	if let Some(request) = &state.member_search[0].request
-		&& request.channel == channel
-		&& state.can_view(channel)
-	{
-		for member in &state.member_search[0].rows {
-			add(&member.user);
-		}
+	for member in searched {
+		add(&member.user);
 	}
 	if let Some(owner) = &state.user {
 		add(owner);
@@ -215,21 +268,104 @@ pub struct MentionSource<'a> {
 	pub channel: Id,
 }
 
-fn member(state: &State, channel: Id, id: Id) -> Option<&model::Member> {
-	state
-		.members
-		.as_ref()
-		.filter(|list| list.channel == channel)
-		.and_then(|list| {
-			list.slots
-				.iter()
-				.flatten()
-				.filter_map(|slot| match slot {
-					model::MemberSlot::Person(m) => Some(m),
-					_ => None,
-				})
-				.find(|member| member.user.id == id)
+fn member_in(list: &model::MemberList, id: Id) -> Option<&model::Member> {
+	list.slots
+		.iter()
+		.flatten()
+		.filter_map(|slot| match slot {
+			model::MemberSlot::Person(member) => Some(member),
+			_ => None,
 		})
+		.find(|member| member.user.id == id)
+}
+
+fn member(state: &State, channel: Id, id: Id) -> Option<&model::Member> {
+	let list = state.members.as_ref()?;
+	if list.channel == channel {
+		return member_in(list, id);
+	}
+	// The member window is loaded for one channel, but a nickname belongs to the whole guild:
+	// a mention in a sibling channel must still resolve it.
+	let guild = state.channels.iter().find(|c| c.id == channel)?.guild?;
+	if list.guild != Some(guild) {
+		return None;
+	}
+	member_in(list, id)
+}
+
+/// Newest server nickname per author in one channel's bounded history.
+///
+/// The picker resolves every candidate at once, so the timeline is scanned here instead of once
+/// per candidate.
+struct HistoryNicknames<'a> {
+	by_user: std::collections::HashMap<Id, &'a str>,
+}
+
+impl<'a> HistoryNicknames<'a> {
+	fn new(state: &'a State, channel: Id) -> Self {
+		let mut by_user = std::collections::HashMap::new();
+		for message in state
+			.timeline
+			.iter()
+			.rev()
+			.filter(|message| message.channel == channel)
+		{
+			if let Some(nick) = message
+				.author_nick
+				.as_deref()
+				.filter(|nick| !nick.is_empty())
+			{
+				by_user.entry(message.author.id).or_insert(nick);
+			}
+		}
+		Self { by_user }
+	}
+
+	fn get(&self, id: Id) -> Option<&'a str> {
+		self.by_user.get(&id).copied()
+	}
+}
+
+/// Server nickname known for this user, independent of which member window is loaded.
+///
+/// Member data is authoritative: a loaded member without a nickname cleared it, so older history
+/// must not resurrect the removed name.
+fn nickname_with<'a>(
+	state: &'a State,
+	channel: Id,
+	id: Id,
+	history: Option<&HistoryNicknames<'a>>,
+) -> Option<&'a str> {
+	if let Some(member) = member(state, channel, id) {
+		return member.nick.as_deref().filter(|nick| !nick.is_empty());
+	}
+	let search = &state.member_search[0];
+	if state.can_view(channel)
+		&& search
+			.request
+			.as_ref()
+			.is_some_and(|request| request.channel == channel)
+		&& let Some(member) = search.rows.iter().find(|member| member.user.id == id)
+	{
+		return member.nick.as_deref().filter(|nick| !nick.is_empty());
+	}
+	match history {
+		Some(history) => history.get(id),
+		// The channel's own history carries the author's server nickname with the message.
+		None => state
+			.timeline
+			.iter()
+			.rev()
+			.filter(|message| message.channel == channel && message.author.id == id)
+			// Skip an empty nickname while scanning, so the newest named message wins, matching
+			// the picker's index instead of falling back to the display name.
+			.find_map(|message| {
+				message
+					.author_nick
+					.as_deref()
+					.filter(|nick| !nick.is_empty())
+			}),
+	}
 }
 
 pub fn find_user<'a>(
@@ -279,10 +415,17 @@ pub fn find_user<'a>(
 }
 
 pub fn mention_label(id: Id, mentions: &[User], source: Option<&MentionSource<'_>>) -> String {
+	mention_label_with(id, mentions, source, None)
+}
+
+fn mention_label_with<'a>(
+	id: Id,
+	mentions: &[User],
+	source: Option<&MentionSource<'a>>,
+	history: Option<&HistoryNicknames<'a>>,
+) -> String {
 	if let Some(source) = source
-		&& let Some(nick) = member(source.state, source.channel, id)
-			.and_then(|member| member.nick.as_deref())
-			.filter(|nick| !nick.is_empty())
+		&& let Some(nick) = nickname_with(source.state, source.channel, id, history)
 	{
 		return format!("@{nick}");
 	}
@@ -392,25 +535,34 @@ fn query(draft: &str, cursor: usize) -> Option<(Range<usize>, &str, Kind)> {
 	}
 	Some((start..end, query, kind))
 }
-pub fn insert(draft: &mut String, pick: Pick, editing: bool) -> Option<usize> {
-	if pick.range.end > draft.len()
-		|| !draft.is_char_boundary(pick.range.start)
-		|| !draft.is_char_boundary(pick.range.end)
+pub fn insert(draft: &mut String, pick: Pick, editing: bool, remaining: usize) -> Option<usize> {
+	let replaced = draft.get(pick.range.clone())?;
+	if matches!(&pick.candidate, Candidate::Timestamp { expected, fingerprint, .. } if replaced != expected || crate::timestamp_picker::fingerprint(draft) != *fingerprint)
 	{
 		return None;
 	}
-	let token = pick.candidate.token();
-	if draft.chars().count() - draft[pick.range.clone()].chars().count() + token.chars().count()
-		> crate::emoji_picker::composer_limit(draft, editing)
-	{
-		return None;
-	}
-	let cursor = draft[..pick.range.start].chars().count() + token.chars().count();
-	draft.replace_range(pick.range, &token);
-	Some(cursor)
+	let start = draft[..pick.range.start].chars().count();
+	let end = start + replaced.chars().count();
+	let range = egui::text::CCursorRange::two(
+		egui::text::CCursor::new(start),
+		egui::text::CCursor::new(end),
+	);
+	let leading_silent =
+		!editing && pick.range.start == 0 && matches!(pick.candidate, Candidate::Silent);
+	let limit = crate::emoji_picker::composer_limit(
+		if leading_silent { "@silent " } else { draft },
+		editing,
+	);
+	crate::emoji_picker::insert_with_limit(
+		draft,
+		&pick.candidate.token(),
+		Some(range),
+		remaining,
+		limit,
+	)
 }
 /// Rank a name against the typed query: prefix hits first, then substrings, then snowflakes.
-fn rank(query: &str, name: &str, id: Id) -> Option<u8> {
+pub(super) fn rank(query: &str, name: &str, id: Id) -> Option<u8> {
 	if query.is_empty() {
 		return Some(1);
 	}
@@ -499,6 +651,7 @@ impl Menu {
 		let Some((range, query, kind)) = cursor.and_then(|cursor| query(draft, cursor)) else {
 			*self = Self {
 				hide_nitro_emojis: self.hide_nitro_emojis,
+				editing: self.editing,
 				..Self::default()
 			};
 			return;
@@ -551,13 +704,16 @@ impl Menu {
 			}
 			Kind::User => {
 				let recency = recent_user_ranks(state, channel, users);
+				let history = HistoryNicknames::new(state, channel);
+				let source = MentionSource { state, channel };
 				let mut ranked = users
 					.iter()
 					.filter_map(|user| {
-						let label = mention_label(
+						let label = mention_label_with(
 							user.id,
 							std::slice::from_ref(user),
-							Some(&MentionSource { state, channel }),
+							Some(&source),
+							Some(&history),
 						);
 						let name = label.strip_prefix('@').unwrap_or(&label);
 						rank(&query, name, user.id)
@@ -606,6 +762,14 @@ impl Menu {
 						(0, if query == "game" { 0 } else { 2 }, 0),
 						Candidate::GameSearch,
 					));
+				}
+				for (name, candidate) in [("time", Candidate::Time), ("silent", Candidate::Silent)]
+				{
+					if (name != "silent" || (!self.editing && self.range.start == 0))
+						&& let Some(rank) = rank(&query, name, Id(0))
+					{
+						ranked.push(((rank, if query == name { 0 } else { 2 }, 0), candidate));
+					}
 				}
 				ranked
 			}
@@ -923,6 +1087,15 @@ fn row(
 		_ => None,
 	};
 	let primary = match candidate {
+		Candidate::Silent | Candidate::Time | Candidate::Timestamp { .. } => {
+			let (icon_kind, label) = if matches!(candidate, Candidate::Silent) {
+				(crate::icons::Icon::Bell, "mention-shortcut-silent")
+			} else {
+				(crate::icons::Icon::Calendar, "mention-shortcut-time")
+			};
+			crate::icons::paint(ui.painter(), icon_kind, icon.shrink(2.0), colors.muted);
+			crate::i18n::translate(label)
+		}
 		Candidate::GameSearch => {
 			crate::icons::paint(
 				ui.painter(),
@@ -954,7 +1127,15 @@ fn row(
 				icon.center(),
 				egui::Align2::CENTER_CENTER,
 				"@",
-				egui::FontId::proportional(16.0),
+				egui::FontId::new(
+					16.0,
+					crate::design::ink_family(
+						ui,
+						crate::design::Weight::Regular,
+						colors.accent_text,
+						colors.accent,
+					),
+				),
 				colors.accent_text,
 			);
 			format!("@{name}")
@@ -1036,6 +1217,10 @@ fn row(
 			selected,
 			match candidate {
 				Candidate::GameSearch => "@game, search games".into(),
+				Candidate::Silent => crate::i18n::translate("mention-shortcut-silent"),
+				Candidate::Time | Candidate::Timestamp { .. } => {
+					crate::i18n::translate("mention-shortcut-time")
+				}
 				Candidate::Game(game) => format!("{}, game", game.name),
 				Candidate::User { name, .. } => name.clone(),
 				Candidate::Mass { name } => format!("@{name}"),
@@ -1053,6 +1238,81 @@ fn row(
 mod tests {
 	use super::*;
 	use model::Channel;
+
+	#[test]
+	fn composer_shortcuts_respect_position_edits_and_conversation_identity() {
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		let mut menu = Menu::default();
+		for (draft, editing, offered) in [
+			("@si", false, true),
+			("hi @si", false, false),
+			("@si", true, false),
+		] {
+			menu.editing = editing;
+			menu.refresh(&state, channel, draft, Some(draft.chars().count()), &[]);
+			assert_eq!(
+				menu.candidates
+					.iter()
+					.any(|c| matches!(c, Candidate::Silent)),
+				offered
+			);
+		}
+		let draft = "hi @ti";
+		menu.refresh(&state, channel, draft, Some(draft.chars().count()), &[]);
+		let at = menu
+			.candidates
+			.iter()
+			.position(|c| matches!(c, Candidate::Time))
+			.unwrap();
+		let mut picker = crate::timestamp_picker::Picker::default();
+		let target = crate::timestamp_picker::Target {
+			generation: state.generation,
+			channel,
+			editing: None,
+		};
+		let mut draft = draft.to_owned();
+		assert!(
+			picker
+				.accept(&mut draft, menu.pick(at).unwrap(), target, 64)
+				.is_none()
+		);
+		assert_eq!(draft, "hi @ti");
+		assert!(picker.is_open());
+		let ctx = egui::Context::default();
+		assert!(
+			picker
+				.show(
+					&ctx,
+					crate::timestamp_picker::Target {
+						generation: target.generation + 1,
+						..target
+					}
+				)
+				.is_none()
+		);
+		assert!(!picker.is_open());
+		let mut view = crate::MessagingUi {
+			navigation_channel: Some(channel),
+			..Default::default()
+		};
+		view.timestamp_picker
+			.accept(&mut draft, menu.pick(at).unwrap(), target, 64);
+		state.drafts.insert(channel, draft.clone());
+		state.open_home();
+		ctx.run_ui(Default::default(), |ui| {
+			let _ = view.show(ui, &mut state);
+		})
+		.drop_without_applying_deltas();
+		assert!(!view.timestamp_picker.is_open());
+		let _ = state.select(channel);
+		ctx.run_ui(Default::default(), |ui| {
+			let _ = view.show(ui, &mut state);
+		})
+		.drop_without_applying_deltas();
+		assert!(!view.timestamp_picker.is_open());
+		assert_eq!(state.drafts[&channel], draft);
+	}
 
 	#[test]
 	fn self_sent_messages_never_mention_viewer() {
@@ -1153,7 +1413,7 @@ mod tests {
 		let mut draft = "Play @game".to_owned();
 		menu.refresh(&state, channel, &draft, Some(draft.chars().count()), &[]);
 		assert!(matches!(menu.candidates[0], Candidate::GameSearch));
-		let cursor = insert(&mut draft, menu.pick(0).unwrap(), false).unwrap();
+		let cursor = insert(&mut draft, menu.pick(0).unwrap(), false, 4096).unwrap();
 		assert_eq!(draft, "Play @game ");
 		menu.refresh(&state, channel, &draft, Some(cursor), &[]);
 		assert!(menu.needs_games());
@@ -1161,7 +1421,7 @@ mod tests {
 		draft = "Play @game dea tonight".into();
 		menu.refresh(&state, channel, &draft, Some("Play @game dea".len()), &[]);
 		assert_eq!(menu.candidates[0].id(), Id(42));
-		insert(&mut draft, menu.pick(0).unwrap(), false).unwrap();
+		insert(&mut draft, menu.pick(0).unwrap(), false, 4096).unwrap();
 		assert_eq!(draft, "Play <@$42>  tonight");
 		assert!(model::mentioned_role_ids(&draft).is_empty());
 	}
@@ -1264,6 +1524,7 @@ mod tests {
 		state.apply(client_core::Envelope {
 			generation: state.generation,
 			event: client_core::Event::GuildChanged(model::GuildPatch {
+				banner: model::Patch::Absent,
 				id: Id(10),
 				name: model::Patch::Value("Longer foreign server name".into()),
 				icon: model::Patch::Value("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
@@ -1450,6 +1711,7 @@ mod tests {
 			guilds: [20, 10]
 				.into_iter()
 				.map(|id| model::Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(id),
@@ -1497,7 +1759,7 @@ mod tests {
 			ids
 		);
 		let mut draft = ":same".into();
-		insert(&mut draft, menu.pick(0).unwrap(), true).unwrap();
+		insert(&mut draft, menu.pick(0).unwrap(), true, 4096).unwrap();
 		assert_eq!(
 			draft,
 			r"[same\_wave](https://cdn.discordapp.com/emojis/10001.gif?size=64) "
@@ -1528,6 +1790,8 @@ mod tests {
 			("@Zo", "<@42> ", None, 1),
 			("#Zo", "<#42> ", Some(Id(9)), 0),
 			("@eve", "@everyone ", Some(Id(9)), 0),
+			("@si", "@silent ", None, 1),
+			("@time", "@time", None, 1),
 		] {
 			let ctx = egui::Context::default();
 			let mut state = State {
@@ -1539,6 +1803,8 @@ mod tests {
 				..State::default()
 			};
 			state.channels.push(model::Channel {
+				user_limit: None,
+				slowmode: 0,
 				last_message: None,
 				id: Id(1),
 				guild,
@@ -1556,6 +1822,7 @@ mod tests {
 				use model::permissions as p;
 				state.channels.push(channel(42, Some(guild), 0, "Zoe"));
 				state.guilds.push(model::Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: guild,
@@ -1627,11 +1894,125 @@ mod tests {
 			output.textures_delta.clear();
 			assert!(commands.is_empty());
 			assert_eq!(state.drafts[&Id(1)], expected);
-			assert!(view.draft_changes.contains(&Id(1)));
+			if draft == "@time" {
+				assert!(view.timestamp_picker.is_open());
+				for key in [egui::Key::Enter, egui::Key::Escape] {
+					ctx.run_ui(
+						egui::RawInput {
+							events: vec![egui::Event::Key {
+								key,
+								physical_key: None,
+								pressed: true,
+								repeat: false,
+								modifiers: egui::Modifiers::NONE,
+							}],
+							..Default::default()
+						},
+						|ui| view.composer(ui, &mut state, Id(1), &ctx, &mut commands),
+					)
+					.drop_without_applying_deltas();
+					assert!(commands.is_empty());
+					assert_eq!(state.drafts[&Id(1)], draft);
+				}
+				assert!(!view.timestamp_picker.is_open());
+				// Reopen and activate the actual Insert button, exercising the modal-to-composer handoff.
+				let mut menu = Menu::default();
+				menu.refresh(&state, Id(1), draft, Some(draft.chars().count()), &[]);
+				let index = menu
+					.candidates
+					.iter()
+					.position(|c| matches!(c, Candidate::Time))
+					.unwrap();
+				view.timestamp_picker.accept(
+					state.drafts.get_mut(&Id(1)).unwrap(),
+					menu.pick(index).unwrap(),
+					crate::timestamp_picker::Target {
+						generation: state.generation,
+						channel: Id(1),
+						editing: None,
+					},
+					4096,
+				);
+				view.draft_changes.clear();
+				let mut button = None;
+				let screen = Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1000.0, 700.0),
+				));
+				for _ in 0..3 {
+					let output = ctx.run_ui(
+						egui::RawInput {
+							screen_rect: screen,
+							..Default::default()
+						},
+						|ui| view.composer(ui, &mut state, Id(1), &ctx, &mut commands),
+					);
+					button = output.shapes.iter().find_map(|shape| match &shape.shape {
+						egui::Shape::Text(text)
+							if text.galley.text()
+								== crate::i18n::translate("timestamp-picker-insert") =>
+						{
+							Some(text.visual_bounding_rect().center())
+						}
+						_ => None,
+					});
+					output.drop_without_applying_deltas();
+				}
+				let button = button.expect("timestamp Insert control");
+				for pressed in [true, false] {
+					ctx.run_ui(
+						egui::RawInput {
+							screen_rect: screen,
+							events: vec![
+								egui::Event::PointerMoved(button),
+								egui::Event::PointerButton {
+									pos: button,
+									button: egui::PointerButton::Primary,
+									pressed,
+									modifiers: egui::Modifiers::NONE,
+								},
+							],
+							..Default::default()
+						},
+						|ui| view.composer(ui, &mut state, Id(1), &ctx, &mut commands),
+					)
+					.drop_without_applying_deltas();
+				}
+				assert!(!view.timestamp_picker.is_open());
+				let inserted = &state.drafts[&Id(1)];
+				let (_, style, len) =
+					model::timestamp_prefix(inserted).expect("inserted timestamp syntax");
+				assert_eq!(style, b'f');
+				assert_eq!(&inserted[len..], " ");
+				let cursor = egui::text_edit::TextEditState::load(&ctx, editor)
+					.unwrap()
+					.cursor
+					.char_range()
+					.unwrap();
+				assert_eq!(cursor.primary.index.0, inserted.chars().count());
+				assert!(view.draft_changes.contains(&Id(1)));
+				assert!(!commands.iter().any(|c| matches!(
+					c,
+					client_core::Command::Send { .. } | client_core::Command::Edit { .. }
+				)));
+			} else {
+				assert!(view.draft_changes.contains(&Id(1)));
+			}
 		}
 	}
 	#[test]
 	fn quiet_mention_replacement_uses_effective_budget_and_edits_remain_literal() {
+		let mut draft = format!("@si{}", "x".repeat(client_core::MAX_CONTENT - 3));
+		let completion = Pick {
+			range: 0..3,
+			candidate: Candidate::Silent,
+		};
+		assert!(insert(&mut draft, completion, false, 64).is_some());
+		assert!(model::message_options::valid(
+			&draft,
+			client_core::MAX_CONTENT,
+			false
+		));
 		for editing in [false, true] {
 			let mut draft = format!("@silent {}@s", "x".repeat(client_core::MAX_CONTENT - 5));
 			let original = draft.clone();
@@ -1643,7 +2024,7 @@ mod tests {
 					name: "Sam".into(),
 				},
 			};
-			assert_eq!(insert(&mut draft, pick, editing).is_some(), !editing);
+			assert_eq!(insert(&mut draft, pick, editing, 4096).is_some(), !editing);
 			if editing {
 				assert_eq!(draft, original);
 			} else {
@@ -1665,6 +2046,7 @@ mod tests {
 			webhook: false,
 			kind: Default::default(),
 			discriminator: 0,
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 		}
@@ -1710,7 +2092,7 @@ mod tests {
 		);
 		output.textures_delta.clear();
 		let mut draft = "čau @Zo".into();
-		assert_eq!(insert(&mut draft, chosen.unwrap(), true), Some(9));
+		assert_eq!(insert(&mut draft, chosen.unwrap(), true, 4096), Some(9));
 		assert_eq!(draft, "čau <@2> ");
 		let users = (1..=1000).map(|id| user(id, "User")).collect::<Vec<_>>();
 		menu.refresh(&State::default(), Id(1), "@", Some(1), &users);
@@ -1721,6 +2103,8 @@ mod tests {
 
 	fn channel(id: u64, guild: Option<Id>, kind: u8, name: &str) -> Channel {
 		Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(id),
 			guild,
 			kind,
@@ -1780,7 +2164,7 @@ mod tests {
 		)
 		.drop_without_applying_deltas();
 		let mut draft = "čau #Žl".into();
-		assert_eq!(insert(&mut draft, pick.unwrap(), true), Some(9));
+		assert_eq!(insert(&mut draft, pick.unwrap(), true, 4096), Some(9));
 		assert_eq!(draft, "čau <#6> ");
 		menu.refresh(&state, Id(3), "#", Some(1), &[]);
 		assert!(menu.candidates.is_empty());
@@ -1792,7 +2176,7 @@ mod tests {
 		assert!(menu.candidates.iter().all(|c| c.token().len() <= 40));
 		let mut full = format!("{} #", "x".repeat(client_core::MAX_CONTENT - 2));
 		menu.refresh(&state, Id(1), &full, Some(client_core::MAX_CONTENT), &[]);
-		assert!(insert(&mut full, menu.pick(0).unwrap(), true).is_none());
+		assert!(insert(&mut full, menu.pick(0).unwrap(), true, 4096).is_none());
 	}
 	#[test]
 	fn emoji_shortcodes_need_two_characters_and_include_usable_server_emoji() {
@@ -1805,6 +2189,7 @@ mod tests {
 		assert_eq!(query(":+1", 3), Some((0..3, "+1", Kind::Emoji)));
 		assert_eq!(query(":-1", 3), Some((0..3, "-1", Kind::Emoji)));
 		let guilds = vec![model::Guild {
+			banner: None,
 			default_message_notifications: None,
 			stickers: None,
 			id: Id(9),
@@ -1857,7 +2242,7 @@ mod tests {
 		let expected =
 			r"hi [heart\_hands\_custom](https://cdn.discordapp.com/emojis/9001.gif?size=64) ";
 		assert_eq!(
-			insert(&mut draft, menu.pick(0).unwrap(), true),
+			insert(&mut draft, menu.pick(0).unwrap(), true, 4096),
 			Some(expected.chars().count())
 		);
 		assert_eq!(draft, expected);
@@ -1867,7 +2252,7 @@ mod tests {
 			.position(|c| matches!(c, Candidate::Unicode { code, .. } if *code == ":heart:"))
 			.unwrap();
 		let mut draft = "hi :he".to_owned();
-		insert(&mut draft, menu.pick(unicode).unwrap(), true).unwrap();
+		insert(&mut draft, menu.pick(unicode).unwrap(), true, 4096).unwrap();
 		assert_eq!(draft, "hi ❤️ ");
 		// Opting out of Nitro-only suggestions drops the animated, other-server emoji only.
 		menu.hide_nitro_emojis = true;
@@ -1895,6 +2280,135 @@ mod tests {
 				code: ":thumbsup:"
 			}
 		)));
+	}
+
+	#[test]
+	fn mentions_use_the_guild_nickname_beyond_the_loaded_member_window() {
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		let channel = state.selected.unwrap();
+		let guild = state.channel(channel).unwrap().guild;
+		let other = state
+			.channels
+			.iter()
+			.find(|c| c.guild == guild && c.id != channel)
+			.map(|c| c.id)
+			.expect("a sibling guild channel");
+		let person = |id: Id, name: &str| {
+			let mut user = test_support::message(1, Id(1)).author;
+			user.id = id;
+			user.name = name.to_owned();
+			user
+		};
+		let member = |id: Id, nick: Option<&str>| model::Member {
+			user: person(id, &format!("Display{id}")),
+			roles: vec![],
+			nick: nick.map(str::to_owned),
+			status: None,
+			custom_status: None,
+			activities: vec![],
+			clients: Default::default(),
+		};
+		let nicknamed = Id(30101);
+		// The window loaded for a sibling channel still names this guild's members.
+		state.members = Some(model::MemberList {
+			guild,
+			channel: other,
+			request: 1,
+			start: 0,
+			total: 1,
+			lazy: false,
+			freshness: model::Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![],
+			slots: vec![Some(model::MemberSlot::Person(member(
+				nicknamed,
+				Some("Server Nick"),
+			)))],
+		});
+		let source = MentionSource {
+			state: &state,
+			channel,
+		};
+		assert_eq!(mention_label(nicknamed, &[], Some(&source)), "@Server Nick");
+		// A user in no loaded window keeps the nickname carried by its own message.
+		let author = Id(30202);
+		let mut message = test_support::message(700, channel);
+		message.author = person(author, "DisplayAuthor");
+		message.author_nick = Some("History Nick".into());
+		state.timeline.insert(message, false, false).unwrap();
+		let source = MentionSource {
+			state: &state,
+			channel,
+		};
+		assert_eq!(mention_label(author, &[], Some(&source)), "@History Nick");
+	}
+
+	#[test]
+	fn an_empty_nickname_keeps_the_newest_named_message() {
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		let channel = state.selected.unwrap();
+		let id = Id(30404);
+		let mut author = test_support::message(1, channel).author;
+		author.id = id;
+		author.name = "Display".into();
+		let mut older = test_support::message(50001, channel);
+		older.author = author.clone();
+		older.author_nick = Some("Server Nick".into());
+		state.timeline.insert(older, false, false).unwrap();
+		// A later message carrying an empty nickname must not hide the one before it.
+		let mut newer = test_support::message(50002, channel);
+		newer.author = author;
+		newer.author_nick = Some(String::new());
+		state.timeline.insert(newer, false, false).unwrap();
+		let source = MentionSource {
+			state: &state,
+			channel,
+		};
+		assert_eq!(mention_label(id, &[], Some(&source)), "@Server Nick");
+	}
+
+	#[test]
+	fn a_removed_server_nickname_is_not_resurrected_from_history() {
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		let channel = state.selected.unwrap();
+		let guild = state.channel(channel).unwrap().guild;
+		let id = Id(30303);
+		let mut author = test_support::message(1, channel).author;
+		author.id = id;
+		author.name = "Display".into();
+		let mut message = test_support::message(40003, channel);
+		message.author = author.clone();
+		message.author_nick = Some("Old Nick".into());
+		state.timeline.insert(message, false, false).unwrap();
+		// The loaded member cleared the nickname; older messages still carry the old one.
+		state.members = Some(model::MemberList {
+			guild,
+			channel,
+			request: 1,
+			start: 0,
+			total: 1,
+			lazy: false,
+			freshness: model::Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![],
+			slots: vec![Some(model::MemberSlot::Person(model::Member {
+				user: author.clone(),
+				roles: vec![],
+				nick: None,
+				status: None,
+				custom_status: None,
+				activities: vec![],
+				clients: Default::default(),
+			}))],
+		});
+		let source = MentionSource {
+			state: &state,
+			channel,
+		};
+		assert_eq!(mention_label(id, &[], Some(&source)), "@Display");
 	}
 }
 
@@ -1940,7 +2454,7 @@ pub(crate) fn debug_image_completion(state: &mut State) -> String {
 							let mut draft = query.to_owned();
 							let pick = menu.keys(&ctx).expect("emoji completion");
 							assert_eq!(
-								insert(&mut draft, pick, false),
+								insert(&mut draft, pick, false, 4096),
 								Some(expected.chars().count())
 							);
 							assert_eq!(draft, expected);
@@ -1967,11 +2481,11 @@ pub(crate) fn debug_member_search_check(state: &State, channel: Id) {
 		.pick(0)
 		.expect("remote nickname must appear in mentions");
 	let mut draft = "@Outside".to_owned();
-	insert(&mut draft, pick, true).unwrap();
+	insert(&mut draft, pick, true, 4096).unwrap();
 	assert_eq!(draft, "<@987654321> ");
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn debug_pointer_check(state: &mut State, channel: Id) {
 	state.game_mentions.finish(Ok(vec![model::GameMention {
 		id: Id(42),
@@ -2088,6 +2602,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 			reply_deleted: false,
 			interaction: None,
 			forwarded: false,
+			forward_origin: None,
 			unsupported: false,
 			extra_content: Default::default(),
 			components: vec![],
@@ -2143,7 +2658,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 			assert!(
 				matches!(&menu.candidates[0], Candidate::User { name, .. } if name == expected)
 			);
-			insert(&mut draft, menu.pick(0).unwrap(), true).unwrap();
+			insert(&mut draft, menu.pick(0).unwrap(), true, 4096).unwrap();
 			assert_eq!(draft, user_mention_token(user.id));
 			let original = format!("@{}", user.name.split_whitespace().next().unwrap());
 			menu.refresh(
@@ -2224,7 +2739,13 @@ pub fn debug_role_mentions_check(state: &mut State) {
 			..Default::default()
 		},
 		|_| {
-			insert(&mut draft, menu.keys(&ctx).expect("role completion"), true).unwrap();
+			insert(
+				&mut draft,
+				menu.keys(&ctx).expect("role completion"),
+				true,
+				4096,
+			)
+			.unwrap();
 		},
 	)
 	.drop_without_applying_deltas();
@@ -2259,6 +2780,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 		&mut thread_draft,
 		menu.pick(0).expect("thread with spaces"),
 		true,
+		4096,
 	)
 	.unwrap();
 	assert_eq!(thread_draft, "<#1549042875830898709> ");
@@ -2295,8 +2817,8 @@ pub fn debug_role_mentions_check(state: &mut State) {
 		let mut role_color = egui::Color32::TRANSPARENT;
 		let output = ctx.run_ui(Default::default(), |ui| {
 			let colors = crate::design::palette(ui);
-			role_color =
-				crate::design::role_name_color(0xe67e22, colors.mention_bg, colors.mention_text);
+			let (_, surface) = crate::design::role_mention_fill(0xe67e22, ui.visuals().panel_fill);
+			role_color = crate::design::role_name_color(0xe67e22, surface, colors.mention_text);
 			assert_ne!(role_color, colors.mention_text);
 			let roles = known_roles(state, channel);
 			let mut preview = egui::text::LayoutJob::default();

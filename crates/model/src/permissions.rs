@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const SEND_POLLS: u128 = 1 << 49;
 pub const ADMINISTRATOR: u128 = 1 << 3;
 pub const KICK_MEMBERS: u128 = 1 << 1;
+pub const BAN_MEMBERS: u128 = 1 << 2;
 pub const MANAGE_GUILD_EXPRESSIONS: u128 = 1 << 30;
 pub const USE_APPLICATION_COMMANDS: u128 = 1 << 31;
 pub const CREATE_GUILD_EXPRESSIONS: u128 = 1 << 43;
@@ -40,6 +41,7 @@ pub const USE_EXTERNAL_STICKERS: u128 = 1 << 37;
 pub const SEND_MESSAGES_IN_THREADS: u128 = 1 << 38;
 pub const MODERATE_MEMBERS: u128 = 1 << 40;
 pub const PIN_MESSAGES: u128 = 1 << 51;
+pub const BYPASS_SLOWMODE: u128 = 1 << 52;
 
 pub const MAX_ROLES: usize = 512;
 pub const MAX_MEMBER_ROLES: usize = 512;

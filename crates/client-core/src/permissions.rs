@@ -452,7 +452,7 @@ impl State {
 	) -> (Option<&p::Role>, Option<&p::Role>) {
 		self.display_roles(guild, &member.roles)
 	}
-	/// Known roles for a server, retained in the service's hierarchy order.
+	/// Known roles for a server, in the order the gateway delivered them.
 	pub fn guild_roles(&self, guild: Id) -> Option<&[p::Role]> {
 		self.permissions
 			.guilds
@@ -471,6 +471,28 @@ impl State {
 					.and_then(|channel| self.live_member_roles(member.guild, channel, user))
 			})
 			.unwrap_or(&member.roles)
+	}
+	/// Roles shown on a profile, highest hierarchy position first.
+	/// Equal positions keep the lower role ID first. `@everyone` is omitted.
+	pub fn profile_roles<'a>(
+		&'a self,
+		user: Id,
+		member: &'a model::GuildProfile,
+	) -> Vec<&'a p::Role> {
+		let role_ids = self.profile_role_ids(user, member);
+		let Some(roles) = self.guild_roles(member.guild) else {
+			return Vec::new();
+		};
+		if role_ids.len() > p::MAX_MEMBER_ROLES {
+			return Vec::new();
+		}
+		let assigned: BTreeSet<Id> = role_ids.iter().copied().collect();
+		let mut roles: Vec<&p::Role> = roles
+			.iter()
+			.filter(|role| role.id != member.guild && assigned.contains(&role.id))
+			.collect();
+		roles.sort_unstable_by(|left, right| right.cmp_hierarchy(left));
+		roles
 	}
 	pub fn profile_name_colors(
 		&self,
@@ -754,11 +776,16 @@ impl State {
 			&& self.permission(channel, p::ATTACH_FILES) == Some(true)
 	}
 	pub fn can_speak(&self, channel: Id) -> bool {
-		self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::SPEAK) == Some(true)
+		// A call Discord moved here needs neither VIEW_CHANNEL nor CONNECT to keep talking.
+		let bits = if self.placed_in(channel) {
+			p::SPEAK
+		} else {
+			p::VIEW_CHANNEL | p::CONNECT | p::SPEAK
+		};
+		self.permission(channel, bits) == Some(true)
 	}
 	pub fn can_stream(&self, channel: Id) -> bool {
-		self.can_call(channel)
-			&& self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::STREAM) == Some(true)
+		self.gateway_connected && self.has_stream_access(channel)
 	}
 	/// Resolve provenance from the bounded catalogs already received for this account.
 	pub fn custom_emoji(&self, id: Id) -> Option<(&model::Guild, &CustomEmoji)> {
@@ -1045,10 +1072,7 @@ impl State {
 			};
 			self.revision += 1;
 		}
-		// Roster access is independent of whether this account has joined a call.
-		let mut roster = std::mem::take(&mut self.voice.roster);
-		roster.retain(|entry| self.can_view(entry.channel));
-		self.voice.roster = roster;
+		// The roster keeps participants of hidden channels; views decide whether to show them.
 		if self
 			.voice
 			.preview

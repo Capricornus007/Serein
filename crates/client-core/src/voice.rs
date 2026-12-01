@@ -7,6 +7,10 @@ use crate::{
 use model::{Id, Member};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_PARTICIPANTS: usize = 64;
+/// Why a join into a room already holding [`MAX_PARTICIPANTS`] people is refused.
+pub const CALL_FULL: &str = "Voice channel exceeds the 64 participant limit";
+/// Why a join into a guild channel at its user limit is refused.
+pub const CHANNEL_FULL: &str = "This voice channel is full";
 pub const MAX_DM_CALLS: usize = 64;
 pub const MAX_DM_CALL_BYTES: usize = MAX_DM_CALLS * size_of::<Id>();
 pub const MAX_ROSTER: usize = 4096;
@@ -82,7 +86,8 @@ pub struct Participant {
 	pub server_deafened: bool,
 	/// Camera on (`self_video`); frames arrive on the call transport.
 	pub video: bool,
-	/// Go Live screen share announced (`self_stream`); viewing needs an explicit watch.
+	/// Go Live screen share announced: `self_stream`, or a private call's stream key. Viewing
+	/// still needs an explicit watch.
 	pub streaming: bool,
 }
 #[derive(Clone)]
@@ -94,7 +99,12 @@ pub struct RosterEntry {
 }
 impl RosterEntry {
 	pub fn bytes(&self) -> usize {
-		size_of::<Self>() + self.member.as_ref().map_or(0, Member::bytes)
+		// The member is stored inline, so only its heap counts beyond `Self`.
+		size_of::<Self>()
+			+ self
+				.member
+				.as_ref()
+				.map_or(0, |m| m.bytes() - size_of::<Member>())
 	}
 }
 
@@ -152,6 +162,9 @@ pub struct State {
 	pub active: Option<Call>,
 	/// Last released local request: service departure or local-only abandonment.
 	pub departed: Option<(Id, u64)>,
+	/// A hangup the gateway stopped waiting for. Discord never confirmed it, but nothing
+	/// blocks the next join any more, so a pending call switch may go ahead.
+	pub abandoned: Option<(Id, u64)>,
 	pub incoming: Option<Id>,
 	/// One explicit outgoing attempt, confirmed only by service ringing recipients.
 	outgoing: Option<(Id, u64, bool)>,
@@ -164,6 +177,9 @@ pub struct State {
 	pub ring_error: Option<(Id, u64, &'static str)>,
 	pub roster: Vec<RosterEntry>,
 	pub preview: Option<StreamPreview>,
+	/// The call Discord moved into its channel. Being connected is the access there (documented
+	/// for obfuscated channels), so the usual view and connect checks do not end that call.
+	placed: Option<(Id, u64)>,
 	sequence: u64,
 }
 impl State {
@@ -294,6 +310,13 @@ pub enum Event {
 		channel: Id,
 		request: u64,
 	},
+	/// Discord moved this device's own session to another voice channel of the same server.
+	/// The call follows it; no join is sent.
+	Moved {
+		from: Id,
+		channel: Id,
+		request: u64,
+	},
 	Snapshot {
 		partial: bool,
 		guild: Option<Id>,
@@ -307,6 +330,13 @@ pub enum Event {
 	},
 	Deleted {
 		channel: Id,
+	},
+	/// A stream in the active call started or ended, announced by its stream key. Private calls
+	/// carry no `self_stream` on their participants, so this is their live signal.
+	ParticipantStream {
+		channel: Id,
+		user: Id,
+		streaming: bool,
 	},
 	ChannelStarted {
 		guild: Id,
@@ -500,7 +530,50 @@ impl ClientState {
 			&& self.gateway_connected
 			&& self.has_voice_access(channel)
 	}
+	/// Why `channel` has no room for this account, if it is full: the most people a call can
+	/// hold, or a guild channel's user limit, which members allowed to move others bypass.
+	pub fn call_full(&self, channel: Id) -> Option<&'static str> {
+		let own = self.user.as_ref().map(|user| user.id);
+		let (count, present) = match self.channel(channel) {
+			Some(c) if c.guild.is_some() => {
+				let mut users = self
+					.voice
+					.roster
+					.iter()
+					.filter(|r| r.channel == channel)
+					.map(|r| r.participant.user);
+				let count = users.clone().count();
+				(count, users.any(|user| Some(user) == own))
+			}
+			Some(_) => (self.voice.dm_participants(channel).len(), false),
+			None => (0, false),
+		};
+		if count >= MAX_PARTICIPANTS {
+			return Some(CALL_FULL);
+		}
+		let limit = self.channel(channel).and_then(|c| c.user_limit)?;
+		// Being in the channel already, from another device, takes no extra place, even when a
+		// moderator moved people in past the limit or it was lowered.
+		(!present
+			&& count >= usize::from(limit)
+			&& self.permission(channel, model::permissions::MOVE_MEMBERS) != Some(true))
+		.then_some(CHANNEL_FULL)
+	}
+	/// Whether Discord itself moved the active server call into `channel`, which may be one this
+	/// account cannot view or join by itself, and whose navigation entry may not have arrived.
+	pub(crate) fn placed_in(&self, channel: Id) -> bool {
+		self.voice.active.as_ref().is_some_and(|call| {
+			call.guild.is_some()
+				&& call.channel == channel
+				// Retrying a failed call is an explicit join and takes the ordinary checks.
+				&& call.phase != Phase::Failed
+				&& self.voice.placed == Some((channel, call.request))
+		})
+	}
 	pub(crate) fn has_voice_access(&self, channel: Id) -> bool {
+		if self.placed_in(channel) {
+			return true;
+		}
 		self.permission(
 			channel,
 			model::permissions::VIEW_CHANNEL | model::permissions::CONNECT,
@@ -527,6 +600,12 @@ impl ClientState {
 	/// Whether an already-established local camera remains permitted to capture media.
 	/// New camera activation must still use `can_camera`, which also requires a live Gateway.
 	pub fn has_camera_access(&self, channel: Id) -> bool {
+		self.has_stream_access(channel)
+	}
+	/// Whether an already-started screen share may keep going. A Gateway outage is not a
+	/// revocation: RESUME replays permission changes, and a fresh READY ends the call itself.
+	/// New shares must still use `can_stream`, which also requires a live Gateway.
+	pub fn has_stream_access(&self, channel: Id) -> bool {
 		!self.demo
 			&& self.auth == AuthState::Authenticated
 			&& self.has_voice_access(channel)
@@ -542,8 +621,20 @@ impl ClientState {
 		muted: bool,
 		deafened: bool,
 	) -> Option<crate::Command> {
+		self.try_start_call(channel, ring, muted, deafened).ok()
+	}
+	/// [`Self::start_call_with_mute`] with the reason a join was refused, for callers that
+	/// report it. A full room also leaves its reason in the status line.
+	pub fn try_start_call(
+		&mut self,
+		channel: Id,
+		ring: bool,
+		muted: bool,
+		deafened: bool,
+	) -> Result<crate::Command, &'static str> {
+		const UNAVAILABLE: &str = "Joining this call is no longer available";
 		if !self.can_call(channel) {
-			return None;
+			return Err(UNAVAILABLE);
 		}
 		// A failed call is not a live one: joining again replaces it instead of being refused.
 		if self
@@ -552,9 +643,13 @@ impl ClientState {
 			.as_ref()
 			.is_some_and(|call| call.phase != Phase::Failed)
 		{
-			return None;
+			return Err("You are already in another call");
 		}
-		let guild = self.channel(channel)?.guild;
+		let guild = self.channel(channel).ok_or(UNAVAILABLE)?.guild;
+		if let Some(full) = self.call_full(channel) {
+			self.status = full;
+			return Err(full);
+		}
 		let ring = ring && guild.is_none() && !self.voice.has_dm_call(channel);
 		let participants: Vec<_> = if guild.is_some() {
 			self.voice
@@ -566,10 +661,6 @@ impl ClientState {
 		} else {
 			self.voice.dm_participants(channel).to_vec()
 		};
-		if participants.len() >= MAX_PARTICIPANTS {
-			self.status = "Voice channel exceeds the 64 participant limit";
-			return None;
-		}
 		let own = participants
 			.iter()
 			.find(|p| self.user.as_ref().is_some_and(|u| u.id == p.user));
@@ -582,6 +673,7 @@ impl ClientState {
 		self.voice.ring_error = None;
 		// A join puts this account back in the channel; an older departure must not outlive it.
 		self.voice.departed = None;
+		self.voice.abandoned = None;
 		self.voice.active = Some(Call {
 			channel,
 			guild,
@@ -602,7 +694,7 @@ impl ClientState {
 		if self.voice.incoming == Some(channel) {
 			self.voice.incoming = None;
 		}
-		Some(crate::Command::Voice(Command::Join {
+		Ok(crate::Command::Voice(Command::Join {
 			channel,
 			request,
 			ring,
@@ -787,6 +879,34 @@ impl ClientState {
 			Event::Departed { channel, request } => {
 				self.voice.departed = Some((channel, request));
 			}
+			Event::Moved {
+				from,
+				channel,
+				request,
+			} => {
+				let participants = self
+					.voice
+					.roster
+					.iter()
+					.filter(|entry| entry.channel == channel)
+					.map(|entry| entry.participant)
+					.take(MAX_PARTICIPANTS)
+					.collect();
+				if let Some(call) = &mut self.voice.active
+					&& call.channel == from
+					&& call.request == request
+					&& call.guild.is_some()
+					&& call.phase != Phase::Failed
+				{
+					call.channel = channel;
+					self.voice.placed = Some((channel, request));
+					call.channel_started_at = None;
+					// Video belongs to the channel left behind; the microphone choice stays.
+					call.camera = false;
+					call.watching = None;
+					call.participants = participants;
+				}
+			}
 			Event::Snapshot {
 				partial,
 				guild,
@@ -902,6 +1022,20 @@ impl ClientState {
 				}
 				if let Some(mut participants) = participants {
 					participants.shrink_to_fit();
+					// The snapshot carries no private share state; keep what the stream keys
+					// announced, also for a call this device has not joined.
+					if let Some((_, retained)) = self
+						.voice
+						.dm_participants
+						.iter()
+						.find(|(id, _)| *id == channel)
+					{
+						for participant in &mut participants {
+							participant.streaming |= retained.iter().any(|previous| {
+								previous.user == participant.user && previous.streaming
+							});
+						}
+					}
 					if let Some(call) = &mut self.voice.active
 						&& call.channel == channel
 					{
@@ -988,6 +1122,25 @@ impl ClientState {
 					if channel.is_some_and(|channel| !self.dm_call_participant(channel, user)) {
 						return;
 					}
+					// A private call announces a share with its stream key, not with
+					// `self_stream`, so a mute or camera update keeps the announced state.
+					let known_streaming = channel
+						.and_then(|channel| {
+							self.voice
+								.dm_participants
+								.iter()
+								.find(|(id, _)| *id == channel)
+						})
+						.and_then(|(_, participants)| {
+							participants
+								.iter()
+								.find(|participant| participant.user == user)
+						})
+						.is_some_and(|participant| participant.streaming);
+					let participant = Participant {
+						streaming: participant.streaming || known_streaming,
+						..participant
+					};
 					// DM voice states arrive whether or not this device has joined; keep the
 					// known call membership current so a later join shows everyone.
 					for (id, participants) in &mut self.voice.dm_participants {
@@ -1037,7 +1190,15 @@ impl ClientState {
 					call.server_muted = server_muted;
 					call.server_deafened = server_deafened;
 				}
+				let previous_streaming = call
+					.participants
+					.iter()
+					.find(|participant| participant.user == user)
+					.is_some_and(|participant| participant.streaming);
 				call.participants.retain(|p| p.user != user);
+				// Private calls carry no `self_stream`; keep what their stream key announced.
+				let streaming =
+					participant.streaming || (call.guild.is_none() && previous_streaming);
 				if channel == Some(call.channel) {
 					if self.user.as_ref().is_some_and(|own| own.id != user) {
 						self.voice.outgoing = None;
@@ -1047,10 +1208,46 @@ impl ClientState {
 						self.status = "Voice channel exceeds the 64 participant limit";
 						return;
 					}
-					call.participants.push(participant);
+					call.participants.push(Participant {
+						streaming,
+						..participant
+					});
 				}
 				if call.watching == Some(user) && (channel != Some(call.channel) || !streaming) {
 					call.watching = None;
+				}
+			}
+			Event::ParticipantStream {
+				channel,
+				user,
+				streaming,
+			} => {
+				// A stream key is the only live signal a private call gives for its participants.
+				if let Some(call) = &mut self.voice.active
+					&& call.channel == channel
+				{
+					if let Some(participant) = call
+						.participants
+						.iter_mut()
+						.find(|participant| participant.user == user)
+					{
+						participant.streaming = streaming;
+					}
+					if !streaming && call.watching == Some(user) {
+						call.watching = None;
+					}
+				}
+				// Keep the retained call membership current, so a later join shows it too.
+				for (known, participants) in &mut self.voice.dm_participants {
+					if *known != channel {
+						continue;
+					}
+					if let Some(participant) = participants
+						.iter_mut()
+						.find(|participant| participant.user == user)
+					{
+						participant.streaming = streaming;
+					}
 				}
 			}
 			Event::Progress {
@@ -1085,6 +1282,15 @@ impl ClientState {
 				if request == 0 || self.voice.active.is_none() {
 					self.status = message;
 				}
+				if request != 0
+					&& self
+						.voice
+						.active
+						.as_ref()
+						.is_none_or(|call| (call.channel, call.request) != (channel, request))
+				{
+					self.voice.abandoned = Some((channel, request));
+				}
 				if let Some(call) = &mut self.voice.active
 					&& call.channel == channel
 					&& call.request == request
@@ -1106,11 +1312,10 @@ impl ClientState {
 		}
 	}
 	fn update_roster(&mut self, entry: RosterEntry) -> bool {
-		if !self.can_view(entry.channel)
-			|| !self
-				.channels
-				.iter()
-				.any(|c| c.id == entry.channel && c.guild == Some(entry.guild) && c.kind == 2)
+		if !self
+			.channels
+			.iter()
+			.any(|c| c.id == entry.channel && c.guild == Some(entry.guild) && c.kind == 2)
 		{
 			return true;
 		}
@@ -1248,10 +1453,12 @@ mod tests {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 			}),
 			guilds: vec![model::Guild {
+				banner: None,
 				default_message_notifications: None,
 				id: Id(10),
 				name: "Synthetic".into(),
@@ -1260,6 +1467,8 @@ mod tests {
 				stickers: None,
 			}],
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(20),
 				guild: Some(Id(10)),
 				kind: 2,
@@ -1477,6 +1686,7 @@ mod tests {
 				auth: AuthState::Authenticated,
 				gateway_connected: true,
 				user: Some(User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: Id(1),
@@ -1487,6 +1697,7 @@ mod tests {
 					discriminator: 0,
 				}),
 				guilds: vec![model::Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(10),
@@ -1497,6 +1708,8 @@ mod tests {
 				channels: [20, 21]
 					.into_iter()
 					.map(|id| Channel {
+						user_limit: None,
+						slowmode: 0,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -1638,6 +1851,7 @@ mod tests {
 			oversized.member = Some(Member {
 				roles: vec![],
 				user: User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: Id(2),
@@ -1756,6 +1970,7 @@ mod tests {
 				auth: AuthState::Authenticated,
 				gateway_connected: true,
 				user: Some(User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: Id(1),
@@ -1766,6 +1981,7 @@ mod tests {
 					discriminator: 0,
 				}),
 				guilds: vec![model::Guild {
+					banner: None,
 					default_message_notifications: None,
 					stickers: None,
 					id: Id(10),
@@ -1776,6 +1992,8 @@ mod tests {
 				channels: [20, 21]
 					.into_iter()
 					.map(|id| Channel {
+						user_limit: None,
+						slowmode: 0,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -1857,7 +2075,7 @@ mod tests {
 					}]),
 				})
 			};
-			// Losing CONNECT does not hide a roster that the account may still view.
+			// Losing CONNECT or VIEW_CHANNEL keeps the roster; the sidebar hides hidden rows.
 			state.apply(Envelope {
 				generation: state.generation,
 				event: access(p::CONNECT),
@@ -1868,13 +2086,7 @@ mod tests {
 				event: access(p::VIEW_CHANNEL),
 			});
 			assert!(!state.can_view(Id(20)));
-			assert_eq!(state.voice.roster.len(), 1);
-			assert_eq!(state.voice.roster[0].channel, Id(21));
-			state.apply_voice(Event::Snapshot {
-				guild: None,
-				partial: true,
-				participants: vec![entry(20)],
-			});
+			assert_eq!(state.voice.roster.len(), 2);
 			state.apply_voice(Event::State {
 				guild: Some(Id(10)),
 				channel: Some(Id(20)),
@@ -1883,30 +2095,55 @@ mod tests {
 				session: None,
 				negotiation_revision: None,
 				member: None,
-				muted: false,
+				muted: true,
 				deafened: false,
 				server_muted: false,
 				server_deafened: false,
 				video: false,
 				streaming: false,
 			});
-			assert_eq!(state.voice.roster.len(), 1);
-			state.apply(Envelope {
-				generation: state.generation,
-				event: access(0),
-			});
-			assert!(state.can_view(Id(20)));
-			assert_eq!(
-				state.voice.roster.len(),
-				1,
-				"Restoring access cannot restore discarded participants"
-			);
-			state.apply_voice(Event::Snapshot {
-				guild: None,
-				partial: true,
-				participants: vec![entry(20)],
-			});
 			assert_eq!(state.voice.roster.len(), 2);
+			assert!(
+				state
+					.voice
+					.roster
+					.iter()
+					.any(|entry| entry.channel == Id(20) && entry.participant.muted),
+				"Hidden channels still receive participant updates"
+			);
+			// Discord moves the call into a channel that has not reached navigation yet, then into
+			// one this account cannot view: being connected is the access, so the call stays.
+			state.start_call(Id(21), false).unwrap();
+			let request = state.voice.active.as_ref().unwrap().request;
+			for (from, channel) in [(21, 22), (22, 20)] {
+				state.apply_voice(Event::Moved {
+					from: Id(from),
+					channel: Id(channel),
+					request,
+				});
+				state.apply(Envelope {
+					generation: state.generation,
+					event: access(p::VIEW_CHANNEL | p::CONNECT),
+				});
+				assert_eq!(
+					state.voice.active.as_ref().map(|call| call.channel),
+					Some(Id(channel))
+				);
+				assert!(state.can_call(Id(channel)));
+			}
+			// Neither a failed moved call nor a later call of this device's own choosing keeps
+			// the exemption: retrying is an explicit join.
+			state.apply_voice(Event::Failed {
+				channel: Id(20),
+				request,
+				message: "Synthetic media failure",
+			});
+			assert!(!state.can_call(Id(20)));
+			let call = state.voice.active.as_mut().unwrap();
+			call.phase = Phase::Connected;
+			assert!(state.can_call(Id(20)));
+			state.voice.active.as_mut().unwrap().request += 1;
+			assert!(!state.can_call(Id(20)));
 		}
 	}
 
@@ -1915,6 +2152,7 @@ mod tests {
 			auth: AuthState::Authenticated,
 			gateway_connected: true,
 			user: Some(User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(1),
@@ -1925,6 +2163,8 @@ mod tests {
 				discriminator: 0,
 			}),
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				last_message: None,
 				id: Id(2),
 				name: "DM".into(),
@@ -1933,6 +2173,7 @@ mod tests {
 				position: 0,
 				kind: 1,
 				recipients: vec![User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: Id(3),
@@ -2206,6 +2447,7 @@ mod tests {
 				auth: AuthState::Authenticated,
 				gateway_connected: true,
 				user: Some(User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: Id(1),
@@ -2216,6 +2458,8 @@ mod tests {
 					discriminator: 0,
 				}),
 				channels: vec![Channel {
+					user_limit: None,
+					slowmode: 0,
 					last_message: None,
 					id: Id(2),
 					name: "DM".into(),
@@ -2224,6 +2468,7 @@ mod tests {
 					position: 0,
 					kind: 1,
 					recipients: vec![User {
+						username: None,
 						primary_guild: None,
 						cosmetics: None,
 						id: Id(3),
@@ -2445,5 +2690,115 @@ mod tests {
 				assert_eq!(state.outgoing_ring(), None, "{end} must consume the intent");
 			}
 		}
+	}
+
+	#[test]
+	fn a_private_call_stream_survives_participant_updates_until_it_ends() {
+		let mut state = dm_state();
+		state.start_call(Id(2), false).unwrap();
+		let peer = Participant {
+			user: Id(3),
+			muted: false,
+			deafened: false,
+			server_muted: false,
+			server_deafened: false,
+			video: false,
+			streaming: false,
+		};
+		let call = state.voice.active.as_mut().unwrap();
+		call.participants = vec![peer];
+		call.watching = Some(Id(3));
+		state.voice.dm_participants = vec![(Id(2), vec![peer])];
+		state.apply_voice(Event::ParticipantStream {
+			channel: Id(2),
+			user: Id(3),
+			streaming: true,
+		});
+		assert!(state.voice.active.as_ref().unwrap().participants[0].streaming);
+
+		// A private call carries no `self_stream`; a mute update must not end the share.
+		state.apply_voice(Event::State {
+			guild: None,
+			member: None,
+			server_muted: false,
+			server_deafened: false,
+			request: None,
+			channel: Some(Id(2)),
+			user: Id(3),
+			session: None,
+			negotiation_revision: None,
+			muted: true,
+			deafened: false,
+			video: false,
+			streaming: false,
+		});
+		let call = state.voice.active.as_ref().unwrap();
+		assert!(
+			call.participants[0].streaming,
+			"a mute keeps the announced stream"
+		);
+		assert_eq!(
+			call.watching,
+			Some(Id(3)),
+			"a mute keeps the stream's watcher"
+		);
+		assert!(state.voice.dm_participants[0].1[0].streaming);
+
+		// A call snapshot carries no stream state either.
+		state.apply_voice(Event::Call {
+			channel: Id(2),
+			ringing: None,
+			participants: Some(vec![Participant {
+				muted: true,
+				..peer
+			}]),
+			unavailable: false,
+		});
+		assert!(
+			state.voice.active.as_ref().unwrap().participants[0].streaming,
+			"a call snapshot keeps the announced stream"
+		);
+		assert!(state.voice.dm_participants[0].1[0].streaming);
+
+		// The stream key is what ends it.
+		state.apply_voice(Event::ParticipantStream {
+			channel: Id(2),
+			user: Id(3),
+			streaming: false,
+		});
+		let call = state.voice.active.as_ref().unwrap();
+		assert!(!call.participants[0].streaming);
+		assert_eq!(
+			call.watching, None,
+			"a stream that stopped cannot stay watched"
+		);
+		// Another conversation's stream leaves this call alone.
+		state.apply_voice(Event::ParticipantStream {
+			channel: Id(9),
+			user: Id(3),
+			streaming: true,
+		});
+		assert!(!state.voice.active.as_ref().unwrap().participants[0].streaming);
+
+		// A stream that started before this device left is still announced after rejoining.
+		state.apply_voice(Event::ParticipantStream {
+			channel: Id(2),
+			user: Id(3),
+			streaming: true,
+		});
+		state.voice.active = None;
+		state.voice.departed = None;
+		state.start_call(Id(2), false).unwrap();
+		assert!(
+			state
+				.voice
+				.active
+				.as_ref()
+				.unwrap()
+				.participants
+				.iter()
+				.any(|participant| participant.user == Id(3) && participant.streaming),
+			"a rejoined call keeps the retained stream"
+		);
 	}
 }

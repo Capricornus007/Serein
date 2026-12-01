@@ -1,6 +1,9 @@
 //! Offline Linux tray check. Run with `dbus-run-session -- cargo run --locked -p tray-debug`.
 #[cfg(target_os = "linux")]
 #[path = "../../../crates/platform/src/tray.rs"]
+// The tool compiles the platform tray source directly and exercises only its D-Bus item, so
+// the menu API it also contains is unused here.
+#[allow(dead_code)]
 mod tray;
 
 pub use egui;
@@ -97,6 +100,11 @@ mod linux {
 			.build()
 			.await?;
 		let tray = start();
+		// A call row ahead of the actions enables Disconnect and shifts every menu id.
+		tray.set_menu(&tray::Menu {
+			call: Some("Synthetic"),
+			..Default::default()
+		});
 		for state in [
 			tray::VoiceState::Unmuted,
 			tray::VoiceState::Speaking,
@@ -131,7 +139,16 @@ mod linux {
 		let menu_path: zbus::zvariant::OwnedObjectPath = item.get_property("Menu").await?;
 		let menu =
 			zbus::Proxy::new(&bus, service.clone(), menu_path, "com.canonical.dbusmenu").await?;
-		for (id, expected) in [(1i32, Event::Show), (2, Event::Minimize), (3, Event::Quit)] {
+		// ksni numbers every row, separators included: call, separator, Show, Minimize,
+		// separator, Mute, Deafen, Disconnect, separator, Quit.
+		for (id, expected) in [
+			(3i32, Event::Show),
+			(4, Event::Minimize),
+			(6, Event::ToggleMute),
+			(7, Event::ToggleDeafen),
+			(8, Event::Disconnect),
+			(10, Event::Quit),
+		] {
 			menu.call::<_, _, ()>(
 				"Event",
 				&(id, "clicked", zbus::zvariant::Value::new(0i32), 0u32),
@@ -172,7 +189,7 @@ mod linux {
 		drop(tray);
 		println!("PASS: host lost during registration");
 		println!(
-			"PASS: absent host, registration, icon, coalesced Show, menu Show/Minimize/Quit, unregister and host loss (synthetic private D-Bus; no desktop rendering)."
+			"PASS: absent host, registration, icon, coalesced Show, menu actions, unregister and host loss (synthetic private D-Bus; no desktop rendering)."
 		);
 		Ok(())
 	}
@@ -240,11 +257,21 @@ fn check_window() {
 			"a confirmed hide must not also close"
 		);
 	}
-	// Nobody can close the hidden window, so this close is the session ending: exit, unconfirmed.
-	let output = ctx.run_logic(&close, |ctx| state.logic(ctx, true, true, Some(false)));
-	let cmds = &output.viewport_commands[&ViewportId::ROOT];
-	assert!(cmds.contains(&Cmd::CancelClose) && cmds.contains(&Cmd::Visible(true)));
-	assert!(state.system_close() && !state.hidden);
+	// Nobody can close the hidden window, so this close is the session ending: exit, unconfirmed,
+	// within the logic pass, since a hidden window gets no ui pass to send a later close.
+	let output = ctx.run_logic(&close, |ctx| {
+		state.logic(ctx, true, true, Some(false));
+		assert!(ctx.input(|i| i.viewport().close_requested()));
+	});
+	assert!(
+		output
+			.viewport_commands
+			.get(&ViewportId::ROOT)
+			.is_none_or(|cmds| !cmds.contains(&Cmd::CancelClose)),
+		"the session close must not wait for the window to be shown"
+	);
+	assert!(state.system_close());
+	state.show(&ctx);
 	state.cancel_quit();
 	assert!(!state.system_close());
 	let _ = ctx.run_logic(&close, |ctx| state.logic(ctx, true, true, Some(true)));

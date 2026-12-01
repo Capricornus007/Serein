@@ -115,6 +115,14 @@ pub fn message(id: u64, channel: Id) -> Message {
 			kind: Default::default(),
 			discriminator: 0,
 			id: Id(if id.is_multiple_of(2) { 1 } else { 2 }),
+			username: Some(
+				if id.is_multiple_of(2) {
+					"demo_account"
+				} else {
+					"offline_friend"
+				}
+				.into(),
+			),
 			primary_guild: (!id.is_multiple_of(2)).then(|| {
 				Box::new(model::ClanTag {
 					guild: Id(10),
@@ -140,6 +148,7 @@ pub fn message(id: u64, channel: Id) -> Message {
 		reply_deleted: false,
 		interaction: None,
 		forwarded: false,
+		forward_origin: None,
 		unsupported: false,
 		components: vec![],
 		sticker_items: vec![],
@@ -221,6 +230,7 @@ pub fn message(id: u64, channel: Id) -> Message {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 			}]
@@ -320,12 +330,14 @@ pub fn demo_state() -> State {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: Some("demo_account".into()),
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(1),
 				name: "You (synthetic)".into(),
 			},
 			guilds: vec![Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				emojis: Some(vec![
@@ -352,6 +364,8 @@ pub fn demo_state() -> State {
 			}],
 			channels: vec![
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					last_message: None,
 					id: Id(20),
 					guild: Some(Id(10)),
@@ -366,6 +380,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					last_message: None,
 					id: Id(21),
 					guild: Some(Id(10)),
@@ -380,6 +396,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					last_message: None,
 					id: Id(22),
 					guild: None,
@@ -394,6 +412,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					last_message: None,
 					id: Id(23),
 					guild: Some(Id(10)),
@@ -408,6 +428,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(40),
 					guild: None,
 					parent_id: None,
@@ -421,6 +443,7 @@ pub fn demo_state() -> State {
 						webhook: false,
 						kind: Default::default(),
 						discriminator: 0,
+						username: None,
 						primary_guild: None,
 						cosmetics: None,
 					}],
@@ -431,6 +454,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(43),
 					guild: None,
 					parent_id: None,
@@ -444,6 +469,7 @@ pub fn demo_state() -> State {
 						webhook: false,
 						kind: Default::default(),
 						discriminator: 0,
+						username: None,
 						primary_guild: None,
 						cosmetics: None,
 					}],
@@ -454,6 +480,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(29),
 					guild: None,
 					parent_id: None,
@@ -469,6 +497,7 @@ pub fn demo_state() -> State {
 							webhook: false,
 							kind: Default::default(),
 							discriminator: 0,
+							username: None,
 							primary_guild: None,
 							cosmetics: None,
 						},
@@ -480,6 +509,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					last_message: None,
 					id: Id(24),
 					guild: Some(Id(10)),
@@ -494,6 +525,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					last_message: None,
 					id: Id(25),
 					guild: Some(Id(10)),
@@ -508,6 +541,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(26),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(24)),
@@ -522,6 +557,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(27),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -539,6 +576,8 @@ pub fn demo_state() -> State {
 					message_count: Some(10),
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(41),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -556,6 +595,8 @@ pub fn demo_state() -> State {
 					message_count: Some(0),
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(42),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -573,6 +614,8 @@ pub fn demo_state() -> State {
 					message_count: Some(6),
 				},
 				Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(28),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(20)),
@@ -631,6 +674,8 @@ pub fn demo_state() -> State {
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3))],
 				channel_mute_until: vec![],
+				flags: Some(0),
+				channel_flags: vec![],
 			}],
 			replace: true,
 		})
@@ -654,6 +699,7 @@ pub fn demo_state() -> State {
 					name: "Avery".into(),
 					avatar: None,
 					discriminator: 0,
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					webhook: false,
@@ -668,6 +714,7 @@ pub fn demo_state() -> State {
 					name: "Rowan".into(),
 					avatar: None,
 					discriminator: 0,
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					webhook: false,
@@ -708,6 +755,7 @@ pub fn demo_state() -> State {
 						webhook: false,
 						kind: Default::default(),
 						discriminator: 0,
+						username: None,
 						primary_guild: None,
 						cosmetics: None,
 					},
@@ -757,8 +805,11 @@ pub fn voice_demo_state() -> State {
 		.find(|c| c.id == Id(25))
 		.unwrap()
 		.name = "Room 3,5".into();
+	// A full two-person room shows the user-limit pill and refuses joins.
 	state.channels.push(Channel {
-		id: Id(26),
+		user_limit: Some(2),
+		slowmode: 0,
+		id: Id(37),
 		guild: Some(Id(10)),
 		parent_id: Some(Id(24)),
 		position: 2,
@@ -771,15 +822,22 @@ pub fn voice_demo_state() -> State {
 		message_count: None,
 		last_message: None,
 	});
+	// The new room carries the server's synthetic permissions like the fixture's other rooms.
+	state
+		.permissions
+		.replace(permission_snapshot(&state))
+		.unwrap();
 	state.voice.roster = [
-		(1, "You (synthetic)", false, false),
-		(2, "Robin with a rather long display name", true, true),
-		(3, "Fern and the midnight orchestra", true, false),
+		(1, "You (synthetic)", false, false, 25),
+		(2, "Robin with a rather long display name", true, true, 25),
+		(3, "Fern and the midnight orchestra", true, false, 25),
+		(4, "Ash", false, false, 37),
+		(5, "Wren", true, false, 37),
 	]
 	.into_iter()
-	.map(|(id, name, muted, deafened)| RosterEntry {
+	.map(|(id, name, muted, deafened, channel)| RosterEntry {
 		guild: Id(10),
-		channel: Id(25),
+		channel: Id(channel),
 		participant: Participant {
 			user: Id(id),
 			muted,
@@ -798,6 +856,7 @@ pub fn voice_demo_state() -> State {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 			},
@@ -828,6 +887,7 @@ pub fn voice_demo_state() -> State {
 			.voice
 			.roster
 			.iter()
+			.filter(|entry| entry.channel == Id(25))
 			.map(|entry| entry.participant)
 			.collect(),
 		error: None,
@@ -979,6 +1039,8 @@ pub fn seed_access_marks(state: &mut State) {
 	const STAFF: Id = Id(11);
 	const ACCESS: Id = Id(60);
 	let channel = |id, kind, parent, position, name: &str| Channel {
+		user_limit: None,
+		slowmode: 0,
 		last_message: None,
 		id: Id(id),
 		guild: Some(GUILD),
@@ -1060,6 +1122,8 @@ pub fn seed_access_marks(state: &mut State) {
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3)), (Id(25), Some(true), Some(3))],
 				channel_mute_until: vec![],
+				flags: Some(0),
+				channel_flags: vec![],
 			}],
 			replace: true,
 		})
@@ -1075,6 +1139,7 @@ pub fn seed_demo_folder_mosaic(state: &mut State) {
 	];
 	for (id, name, hash) in EXTRA {
 		state.guilds.push(Guild {
+			banner: None,
 			default_message_notifications: None,
 			stickers: None,
 			emojis: None,
@@ -1150,6 +1215,7 @@ pub fn chat_demo_state() -> State {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 			}];
@@ -1184,9 +1250,16 @@ pub fn chat_demo_state() -> State {
 pub fn forwarded_demo_state() -> State {
 	let mut state = audio_demo_state();
 	let messages: Vec<_> = state.timeline.iter().cloned().collect();
+	let guild = state.guilds.first().map(|guild| guild.id);
 	state.timeline.clear();
 	for mut message in messages {
 		message.forwarded = true;
+		// A source in a joined server with a real snowflake time, as Discord sends it.
+		message.forward_origin = Some(model::ForwardOrigin {
+			guild,
+			channel: message.channel,
+			message: Id(1_300_000_000_000_000_000 + message.id.0),
+		});
 		message.content.clear();
 		state.timeline.insert(message, false, false).unwrap();
 	}
@@ -1332,6 +1405,7 @@ pub fn system_demo_state() -> State {
 			webhook: false,
 			kind: Default::default(),
 			discriminator: 0,
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 		}];
@@ -1395,6 +1469,89 @@ pub fn video_demo_state() -> State {
 	state
 }
 
+/// Offline playable link embeds: a SoundCloud-shaped `video` card whose video is the hosted
+/// player page and whose thumbnail is the square track artwork, and an `audio` card for a
+/// plain link to an audio file. Nothing in them is real: the demo player substitutes a
+/// bundled clip when a card is played.
+pub fn soundcloud_demo_state() -> State {
+	let mut state = chat_demo_state();
+	state.timeline.clear();
+	let mut message = message(603, Id(20));
+	message.content = "https://soundcloud.com/synthetic-artist/synthetic-track".into();
+	message.attachments.clear();
+	message.embeds = vec![Embed {
+		kind: "video".into(),
+		title: Some("Synthetic track (prod synthetic)".into()),
+		description: Some(
+			"@synthetic @example\n\nfirst line of a synthetic caption\nsecond line of a synthetic caption\nthird line that keeps the card's text short\nfourth line before the service truncates it\nfifth line of the synthetic caption\nsixth line of the synthetic ca"
+				.into(),
+		),
+		url: Some("https://soundcloud.com/synthetic-artist/synthetic-track".into()),
+		author: Some(EmbedAuthor {
+			name: "synthetic-artist".into(),
+			url: Some("https://soundcloud.com/synthetic-artist".into()),
+			..Default::default()
+		}),
+		provider: Some(EmbedAuthor {
+			name: "SoundCloud".into(),
+			url: Some("https://soundcloud.com/".into()),
+			..Default::default()
+		}),
+		thumbnail: Some(EmbedMedia {
+			url: Some("https://cdn.example.com/synthetic/artwork-t500x500.jpg".into()),
+			proxy_url: Some(
+				"https://images-ext-1.discordapp.net/external/syntheticartworkhash/https/cdn.example.com/synthetic/artwork-t500x500.jpg".into(),
+			),
+			width: 500,
+			height: 500,
+			..Default::default()
+		}),
+		video: Some(EmbedMedia {
+			url: Some(
+				"https://w.soundcloud.com/player/?url=https%3A%2F%2Fapi.soundcloud.com%2Ftracks%2Fsoundcloud%253Atracks%253A1000000001&auto_play=false&show_artwork=true&visual=true&origin=twitter".into(),
+			),
+			width: 435,
+			height: 400,
+			..Default::default()
+		}),
+		..Default::default()
+	}];
+	let mut link = crate::message(604, Id(20));
+	link.content = "https://cdn.example.com/synthetic/synthetic-mix.mp3".into();
+	link.attachments.clear();
+	link.embeds = vec![Embed {
+		kind: "audio".into(),
+		title: Some("Synthetic mix".into()),
+		description: Some("A synthetic audio file served over a plain link.".into()),
+		url: Some("https://cdn.example.com/synthetic/synthetic-mix.mp3".into()),
+		provider: Some(EmbedAuthor {
+			name: "cdn.example.com".into(),
+			..Default::default()
+		}),
+		thumbnail: Some(EmbedMedia {
+			url: Some("https://cdn.example.com/synthetic/mix-cover.jpg".into()),
+			proxy_url: Some(
+				"https://images-ext-1.discordapp.net/external/syntheticmixhash/https/cdn.example.com/synthetic/mix-cover.jpg".into(),
+			),
+			width: 640,
+			height: 640,
+			..Default::default()
+		}),
+		audio: Some(EmbedMedia {
+			url: Some("https://cdn.example.com/synthetic/synthetic-mix.mp3".into()),
+			proxy_url: Some(
+				"https://media.discordapp.net/external/syntheticmixhash/https/cdn.example.com/synthetic/synthetic-mix.mp3".into(),
+			),
+			..Default::default()
+		}),
+		..Default::default()
+	}];
+	state.timeline.insert(link, false, false).unwrap();
+	state.timeline.insert(message, false, false).unwrap();
+	state.revision += 1;
+	state
+}
+
 /// Offline friends overview using existing synthetic relationship data.
 pub fn friends_demo_state() -> State {
 	let mut state = demo_state();
@@ -1409,6 +1566,7 @@ pub fn friends_demo_state() -> State {
 					webhook: false,
 					kind: Default::default(),
 					discriminator: 0,
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 				},
@@ -1423,6 +1581,7 @@ pub fn friends_demo_state() -> State {
 					webhook: false,
 					kind: Default::default(),
 					discriminator: 0,
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 				},
@@ -1440,6 +1599,7 @@ pub fn friends_demo_state() -> State {
 					name: "Avery".into(),
 					avatar: None,
 					discriminator: 0,
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					webhook: false,
@@ -1454,6 +1614,7 @@ pub fn friends_demo_state() -> State {
 					name: "Morgan".into(),
 					avatar: None,
 					discriminator: 0,
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					webhook: false,
@@ -1728,6 +1889,8 @@ mod tests {
 					overrides_known: true,
 					mute_until: None,
 					channel_mute_until: vec![],
+					flags: Some(0),
+					channel_flags: vec![],
 					guild: None,
 					muted: Some(false),
 					suppress_everyone: Some(false),
@@ -1845,6 +2008,8 @@ mod tests {
 			overrides_known: true,
 			mute_until: None,
 			channel_mute_until: vec![],
+			flags: Some(0),
+			channel_flags: vec![],
 			guild: channel.guild,
 			muted: Some(false),
 			suppress_everyone: Some(false),
@@ -1929,6 +2094,8 @@ mod tests {
 					overrides_known: true,
 					mute_until: None,
 					channel_mute_until: vec![],
+					flags: Some(0),
+					channel_flags: vec![],
 					guild: None,
 					muted: Some(false),
 					suppress_everyone: Some(false),
@@ -1957,6 +2124,8 @@ mod tests {
 					overrides_known: true,
 					mute_until: None,
 					channel_mute_until: vec![],
+					flags: Some(0),
+					channel_flags: vec![],
 					guild: None,
 					muted: Some(false),
 					suppress_everyone: Some(false),
@@ -1979,6 +2148,8 @@ mod tests {
 					overrides_known: true,
 					mute_until: None,
 					channel_mute_until: vec![],
+					flags: Some(0),
+					channel_flags: vec![],
 					guild: None,
 					muted: Some(false),
 					suppress_everyone: Some(false),
@@ -2030,6 +2201,8 @@ mod tests {
 					excerpt: "pin".into(),
 					attachments: vec![],
 					embeds: vec![],
+					forwarded: false,
+					forward_origin: None,
 				})
 				.collect(),
 			total: 0,
@@ -2163,6 +2336,8 @@ mod tests {
 					excerpt: "synthetic match".into(),
 					attachments: vec![],
 					embeds: vec![],
+					forwarded: false,
+					forward_origin: None,
 				}],
 				total,
 				partial: false,
@@ -2278,6 +2453,8 @@ mod tests {
 					excerpt: "index text".into(),
 					attachments: vec![],
 					embeds: vec![],
+					forwarded: false,
+					forward_origin: None,
 				}],
 				total: 50,
 				partial: false,

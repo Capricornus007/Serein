@@ -2,6 +2,7 @@ use client_core::{Envelope, Event};
 use model::Id;
 use std::time::Instant;
 mod soak;
+/// Dispatch synthetic workloads; ACK mode isolates HTTP-result reduction from fixture preparation.
 fn main() {
 	if std::env::args().nth(1).as_deref() == Some("--soak") {
 		let seconds = std::env::args()
@@ -16,11 +17,20 @@ fn main() {
 		return;
 	}
 	if std::env::args().nth(1).as_deref() == Some("--navigation") {
-		navigation();
+		navigation(3, 0);
+		hover_navigation();
+		return;
+	}
+	if std::env::args().nth(1).as_deref() == Some("--wide-navigation") {
+		navigation(9, 20_000);
 		return;
 	}
 	if std::env::args().nth(1).as_deref() == Some("--wide-channels") {
 		wide_channels();
+		return;
+	}
+	if std::env::args().nth(1).as_deref() == Some("--ack-reconciliation") {
+		ack_reconciliation();
 		return;
 	}
 	let start = Instant::now();
@@ -80,12 +90,15 @@ fn wide_channels() {
 	assert_eq!(state.timeline.bytes(), 0);
 }
 
-fn navigation() {
+fn navigation(conversations: u64, padding: u64) {
 	let mut state = test_support::demo_state();
-	let channels = [Id(20), Id(21), Id(22)];
-	state.channels = channels
-		.into_iter()
+	// Repeatedly visit conversations at the end of the slice so a scan crosses all padding.
+	state.channels = (100_000..100_000 + padding)
+		.chain(20..20 + conversations)
+		.map(Id)
 		.map(|id| model::Channel {
+			user_limit: None,
+			slowmode: 0,
 			id,
 			guild: None,
 			parent_id: None,
@@ -100,13 +113,14 @@ fn navigation() {
 			icon: None,
 		})
 		.collect();
+	state.invalidate_navigation();
 	state.selected = None;
 	state.timeline.clear();
 	let mut samples = Vec::with_capacity(10_000);
 	let mut hits = 0;
 	let mut requests = 0;
-	for step in 0..10_003 {
-		let channel = channels[step % channels.len()];
+	for step in 0..conversations + 10_000 {
+		let channel = Id(20 + step % conversations);
 		let started = Instant::now();
 		let command = state.select(channel);
 		let elapsed = started.elapsed();
@@ -124,7 +138,7 @@ fn navigation() {
 			);
 			assert_eq!(state.freshness, model::Freshness::Fresh);
 			assert_eq!(state.timeline.len(), 50);
-			if step >= 3 {
+			if step >= conversations {
 				samples.push(elapsed);
 				hits += 1;
 			}
@@ -138,7 +152,7 @@ fn navigation() {
 				.iter()
 				.all(|message| message.channel == channel)
 		);
-		if step >= 3 {
+		if step >= conversations {
 			samples.push(elapsed);
 			hits += usize::from(state.timeline.row_count() != 0);
 			requests += 1;
@@ -159,8 +173,10 @@ fn navigation() {
 	}
 	samples.sort_unstable();
 	println!(
-		"Synthetic navigation: 10000 selections across three 50-message conversations; immediate previews {hits}/10000; revalidation requests {requests}; select median {:?}, p95 {:?}. Measures core selection only, not native display latency, RSS or Discord compatibility.",
-		samples[5000], samples[9499],
+		"Synthetic navigation: 10000 selections across {conversations} 50-message conversations in {} channels; immediate previews {hits}/10000; revalidation requests {requests}; select median {:?}, p95 {:?}. Measures core selection only, not native display latency, RSS or Discord compatibility.",
+		state.channels.len(),
+		samples[5000],
+		samples[9499],
 	);
 	println!(
 		"Navigation retained: {} dormant windows; {} active plus dormant rows; {} estimated retained bytes (not RSS).",
@@ -171,7 +187,6 @@ fn navigation() {
 	state.logout();
 	assert_eq!(state.timeline.row_count(), 0);
 	assert!(!state.has_unsent());
-	hover_navigation();
 }
 
 /// First visits to conversations, each hovered for the dwell before its click, against a sweep
@@ -186,6 +201,8 @@ fn hover_navigation() {
 	state.timeline.clear();
 	state.channels = (100..140)
 		.map(|id| model::Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(id),
 			guild: None,
 			parent_id: None,
@@ -273,5 +290,104 @@ fn hover_navigation() {
 		"Hover navigation retained: {} dormant windows; {} estimated retained bytes (not RSS).",
 		state.resident_window_count(),
 		state.resident_history_bytes()
+	);
+}
+
+/// Time ACK reduction with all 4,096 activity slots occupied; exclude fixture construction.
+fn ack_reconciliation() {
+	use client_core::{Command, State, auth::AuthState, read_state};
+	/// Populate the activity cap outside the timed reducer operation.
+	fn full_ledger() -> State {
+		let mut state = test_support::demo_state();
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		state.selected = None;
+		state.timeline.clear();
+		let template = state.channels[0].clone();
+		state.channels = (0..1024_u64)
+			.map(|index| model::Channel {
+				id: Id(10_000 + index),
+				guild: None,
+				parent_id: None,
+				kind: 1,
+				last_message: Some(Id(1)),
+				recipients: vec![],
+				..template.clone()
+			})
+			.collect();
+		state.invalidate_navigation();
+		state
+			.apply_read_state(read_state::Event::Snapshot {
+				entries: Some(
+					state
+						.channels
+						.iter()
+						.map(|c| (c.id, Some(Id(1)), 0))
+						.collect(),
+				),
+				version: None,
+				partial: false,
+			})
+			.unwrap();
+		for index in 0..1024_u64 {
+			for offset in 1..=4 {
+				let mut message =
+					test_support::message(1_000_000 + index * 8 + offset, Id(10_000 + index));
+				message.author.id = Id(999_999);
+				state.apply(Envelope {
+					generation: state.generation,
+					event: Event::Message(message),
+				});
+			}
+		}
+		assert_eq!(state.unread_count(Id(10_000)), 4);
+		assert_eq!(state.unread_count(Id(11_023)), 4);
+		state
+	}
+	let mut partial = std::time::Duration::ZERO;
+	let mut bulk = std::time::Duration::ZERO;
+	for _ in 0..8 {
+		let mut state = full_ledger();
+		let Command::MarkRead {
+			channel,
+			message,
+			request,
+			..
+		} = state
+			.prepare_mark_left_channel_read(Id(10_000), Id(1_000_002))
+			.unwrap()
+		else {
+			panic!("partial read")
+		};
+		let start = Instant::now();
+		state
+			.apply_read_state(read_state::Event::Result {
+				channel,
+				message,
+				request,
+				result: Ok(()),
+			})
+			.unwrap();
+		partial += start.elapsed();
+		assert_eq!(state.read_marker(channel), Some(Some(message)));
+		let mut state = full_ledger();
+		let Command::MarkAllRead { request, channels } = state.prepare_mark_all_read().unwrap()
+		else {
+			panic!("bulk read")
+		};
+		assert_eq!(channels.len(), 1024);
+		let start = Instant::now();
+		state
+			.apply_read_state(read_state::Event::AllAck {
+				request,
+				acked: channels.len(),
+				result: Ok(()),
+			})
+			.unwrap();
+		bulk += start.elapsed();
+		assert!(!state.can_mark_all_read());
+	}
+	println!(
+		"Full-ledger ACK reducer: 8 partial reads in {partial:?}; 8 bulk reads of 1024 channels in {bulk:?}; 4096 observations before each ACK. Excludes setup, RSS, UI and live compatibility."
 	);
 }

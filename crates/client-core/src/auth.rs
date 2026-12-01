@@ -1,4 +1,7 @@
-use std::{fmt, future::Future};
+use std::{
+	fmt,
+	sync::{Arc, OnceLock},
+};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +19,12 @@ pub enum Failure {
 	Expired,
 	#[error("Verification challenge unsupported; complete it in an official flow")]
 	Challenged,
+	#[error(
+		"Discord restricted this account; authenticated traffic stopped; check the official client"
+	)]
+	AccountRestricted,
+	#[error("Discord blocked this client request; connection stopped; check the official client")]
+	ServiceBlocked,
 	#[error("Permission denied")]
 	Forbidden,
 	#[error("Rate limited; wait for the service cooldown before retrying")]
@@ -47,22 +56,32 @@ impl Failure {
 	}
 	pub fn label(self) -> &'static str {
 		match self {
-			Self::Expired => "Session expired · reconnect explicitly; drafts remain in RAM",
-			Self::Challenged => "Security challenge · unsupported here; connection stopped",
+			Self::Expired => "Your session expired. Sign in again.",
+			Self::Challenged => {
+				"Discord asked for a security check Serein cannot complete. Finish it in the official client."
+			}
 			Self::Forbidden => "Permission denied",
-			Self::RateLimited => "Rate limited · wait before retrying",
+			Self::AccountRestricted => {
+				"Discord needs attention on your account. Check the official client."
+			}
+			Self::ServiceBlocked => "Discord blocked this request. Check the official client.",
+			Self::RateLimited => "Rate limited. Wait a moment and try again.",
 			Self::Network => "Connection failed",
-			Self::Ambiguous => "Outcome unknown · check the official client before retrying",
-			Self::Protocol => "Unsupported service response",
+			Self::Ambiguous => {
+				"Could not confirm that it went through. Check the official client before retrying."
+			}
+			Self::Protocol => "Discord sent a response Serein cannot read.",
 			Self::ProtocolAt(stage) | Self::CapacityAt(stage) => stage,
-			Self::Capacity => "Safe capacity exceeded · connection stopped",
-			Self::InvalidCredential => "Invalid session input or bot account rejected",
+			Self::Capacity => "Too much data to handle safely. Connection stopped.",
+			Self::InvalidCredential => "That is not a valid user session.",
 		}
 	}
 	pub fn ends_session(self) -> bool {
 		matches!(
 			self,
 			Self::Expired
+				| Self::AccountRestricted
+				| Self::ServiceBlocked
 				| Self::Challenged
 				| Self::Capacity
 				| Self::CapacityAt(_)
@@ -70,6 +89,29 @@ impl Failure {
 		)
 	}
 }
+/// Which response ended a session as expired, for the copyable failure report. `source` is a
+/// fixed label; `route` keeps only static path words, never IDs, invite codes, queries or
+/// remote text. `code` is the response's numeric JSON error code, which tells one 401 from another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expiry {
+	pub source: &'static str,
+	pub code: Option<u32>,
+	pub route: Option<Box<str>>,
+}
+impl fmt::Display for Expiry {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(self.source)?;
+		if let Some(code) = self.code {
+			write!(f, " code {code}")?;
+		}
+		match &self.route {
+			Some(route) => write!(f, " on {route}"),
+			None => Ok(()),
+		}
+	}
+}
+/// Shared between the transports and the app; the first recorded cause wins.
+pub type ExpirySlot = Arc<OnceLock<Expiry>>;
 /// Intentionally neither Clone nor Serialize. Exposure is limited to transport adapters.
 pub struct SessionSecret(Zeroizing<String>);
 impl SessionSecret {
@@ -99,9 +141,6 @@ impl fmt::Debug for SessionSecret {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str("SessionSecret([REDACTED])")
 	}
-}
-pub trait AuthProvider {
-	fn authenticate(&mut self) -> impl Future<Output = Result<model::User, Failure>> + Send;
 }
 #[cfg(test)]
 mod tests {

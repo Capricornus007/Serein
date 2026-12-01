@@ -281,6 +281,8 @@ mod tests {
 
 	fn channel(id: u64, parent: Option<Id>, kind: u8) -> Channel {
 		Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(id),
 			guild: Some(Id(1)),
 			parent_id: parent,
@@ -307,6 +309,7 @@ mod tests {
 			id: Id(id),
 			channel,
 			author: model::User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(2),
@@ -332,6 +335,7 @@ mod tests {
 			reply_deleted: false,
 			interaction: None,
 			forwarded: false,
+			forward_origin: None,
 			unsupported: false,
 			extra_content: Default::default(),
 			embeds: vec![],
@@ -346,6 +350,7 @@ mod tests {
 			freshness: Freshness::Fresh,
 			selected: Some(Id(10)),
 			user: Some(model::User {
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 				id: Id(2),
@@ -356,6 +361,7 @@ mod tests {
 				discriminator: 0,
 			}),
 			guilds: vec![Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				emojis: None,
@@ -568,6 +574,8 @@ mod tests {
 						Event::ThreadChanged {
 							guild: Id(guild),
 							patch: model::ChannelPatch {
+								user_limit: model::Patch::Absent,
+								slowmode: model::Patch::Absent,
 								icon: model::Patch::Absent,
 								id: Id(id),
 								name: model::Patch::Value("Updated archive metadata".into()),

@@ -51,8 +51,10 @@ general-start-minimized = Iniciar minimizado
 general-start-minimized-description = Comece em segundo plano, fora do seu caminho.
 general-startup-unavailable = A inicialização automática está disponível no Windows e no macOS.
 general-window = Janela
-general-hide-decorations = Ocultar decorações de janelas
-general-hide-decorations-description = Remova a barra de título e as bordas do sistema. Use seu gerenciador de janelas para mover, redimensionar ou fechar o Serein.
+general-hide-decorations = Sem barra de título
+general-hide-decorations-description = Para gerenciadores de janelas lado a lado: remove todas as barras de título e bordas, incluindo a do próprio Serein. Mova, redimensione ou feche o Serein com seu gerenciador de janelas.
+general-custom-title-bar = Barra de título personalizada
+general-custom-title-bar-description = Substitui a barra de título do sistema pela barra de cabeçalho do próprio Serein, no estilo GTK 4.
 general-hide-title-bar = Ocultar barra de título do Serein
 general-hide-title-bar-description = Use a barra de título do sistema e os botões da janela.
 general-keep-menu-bar = Mantenha Serein na barra de menu
@@ -65,6 +67,13 @@ general-graphics = Gráficos
 general-render-with = Renderizar com
 general-gpu-restart = Entra em vigor na próxima vez que Serein for iniciado.
 general-gpu-current-prefix = Atualmente desenhando com
+general-steady-refresh-rate = Taxa de atualização estável
+general-steady-refresh-rate-description = Enquanto Serein é a janela ativa, desenha na taxa de atualização da tela, para que telas com taxa de atualização variável (VRR, G-SYNC, FreeSync) possam manter uma única taxa em vez de piscar. Consome mais energia.
+steady-refresh-prompt-title = Tela G-SYNC detectada
+steady-refresh-prompt-body = Serein só redesenha quando algo muda, o que pode fazer uma tela G-SYNC piscar enquanto Serein é a janela ativa. A taxa de atualização estável evita isso desenhando na taxa de atualização da tela, mas consome mais energia. Ativar?
+steady-refresh-prompt-turn-on = Ativar
+steady-refresh-prompt-keep-off = Não, obrigado
+steady-refresh-prompt-settings = Você pode mudar isso depois nas configurações, em { $page } > { $group }.
 gpu-automatic = Automático
 gpu-high-performance = Alto desempenho
 gpu-power-saving = Economia de energia
@@ -83,6 +92,10 @@ your-account = Sua conta
 reconnecting = Reconectando…
 hide-chat = Ocultar bate-papo
 show-chat = Mostrar bate-papo
+settings-text-sizes = Tamanho do texto
+settings-text-size-chat = Mensagens do bate-papo
+settings-text-size-channels = Lista de canais
+settings-text-size-members = Lista de membros
 search-conversation = Pesquisar esta conversa
 show-member-list = Mostrar lista de membros
 pinned-messages = Mensagens fixadas
@@ -302,7 +315,14 @@ attachments-media-menu-unavailable-for-synthetic-attachments = Indisponível par
 # Context: open_original
 attachments-open-original-open-original = Abra o original…
 # Context: pending_card
+attachments-mark-spoiler = Marcar anexo como spoiler
+attachments-remove-spoiler = Remover marcação de spoiler
+attachments-spoiler-label = Spoiler
 attachments-pending-card-remove-attachment = Remover anexo
+# Context: pending_viewer
+attachments-pending-viewer-full-size-unavailable = Prévia em tamanho original indisponível
+attachments-pending-viewer-loading = Carregando imagem em tamanho real…
+attachments-pending-viewer-close = Fechar (Esc)
 attachments-loading-card-preparing = Preparando…
 # Context: show_status
 attachments-show-status-cancel-download = Cancelar download
@@ -398,6 +418,15 @@ message-request-title = Solicitação de mensagem
 ## crates/ui/src/channel_menu.rs
 # Context: context
 channel-menu-context-add-to-favorites = Adicionar aos favoritos
+channel-menu-context-remove-from-channel-list = Remover da lista de canais
+channel-menu-context-add-to-channel-list = Adicionar à lista de canais
+channel-browser-title = Explorar canais
+channel-browser-subtitle = Escolha quais canais aparecem na sua lista de canais.
+channel-browser-show-all-channels = Mostrar todos os canais
+channel-browser-search = Buscar canais
+channel-browser-follow-category = Seguir categoria
+channel-browser-saving = Salvando…
+channel-browser-unavailable = As configurações da lista de canais não estão disponíveis agora.
 # Context: context
 channel-menu-context-copy-channel-id = Copiar ID do canal
 # Context: context
@@ -1637,22 +1666,14 @@ main-restoring-screen-use-a-different-account = Use uma conta diferente
 main-restoring-screen-welcome-back = bem vindo de volta
 # Context: sign_in_accounts
 main-sign-in-accounts-saved-accounts = Contas salvas
-# Context: sign_in_consent
-main-sign-in-consent-i-own-this-account-and-authorize-this-session = Eu possuo esta conta e autorizo ​​esta sessão.
-# Context: sign_in_consent
-main-sign-in-consent-passwords-and-2fa-stay-on-discord-s-own-login-page = As senhas e 2FA permanecem na página de login do Discord; apenas o token da sessão é mantido no armazenamento de credenciais do seu sistema operacional.
 # Context: sign_in_disclosures
 main-sign-in-disclosures-about-serein = Sobre Serein
 # Context: sign_in_disclosures
 main-sign-in-disclosures-connect-with-this-token = Conecte-se com este token
 # Context: sign_in_disclosures
-main-sign-in-disclosures-for-owners-who-already-hold-a-valid-discord-session-token = Para proprietários que já possuem um token de sessão Discord válido, por exemplo, de outra instalação do Serein conectada. Senhas e 2FA nunca são usados ​​aqui; isso ignora totalmente a página de login hospedada do Discord.
-# Context: sign_in_disclosures
 main-sign-in-disclosures-forget-saved-login = Esqueci o login salvo
 # Context: sign_in_disclosures
 main-sign-in-disclosures-session-token = Token de sessão
-# Context: sign_in_disclosures
-main-sign-in-disclosures-sign-in-with-a-session-token = Faça login com um token de sessão
 # Context: sign_in_header
 main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = Continue com uma conta salva ou faça login com outra.
 # Context: sign_in_header
@@ -1686,6 +1707,8 @@ markdown-confirm-external-link-cancel = Cancelar
 markdown-confirm-external-link-open-external-link = Abrir link externo?
 # Context: confirm_external_link
 markdown-confirm-external-link-open-in-browser = Abrir no navegador
+# Context: confirm_external_link
+markdown-confirm-external-link-only-the-start-fits = Só o início desta mensagem cabe no link; o restante não é enviado. Este destino abre no seu navegador padrão.
 # Context: confirm_external_link
 markdown-confirm-external-link-this-destination-opens-in-your-default-browser = Este destino abre no seu navegador padrão.
 # Context: show_emoji
@@ -2065,8 +2088,6 @@ profile-edit-show-you-have-unsaved-changes = Você tem alterações não salvas.
 profiles-activity-card-activity-options = Opções de atividade
 # Context: activity_card
 profiles-activity-card-copy-activity = Atividade de cópia
-# Context: activity_card
-profiles-activity-card-listening-to-spotify = Ouvindo Spotify
 # Context: activity_row
 profiles-activity-row-show = Mostrar
 # Context: activity_verb
@@ -2121,6 +2142,7 @@ profiles-more-menu-unblock = Desbloquear
 profiles-more-menu-unmute = Ativar som
 # Context: role_chips
 profiles-role-chips-show-remaining-roles = Mostrar funções restantes
+profiles-role-chips-add-role = Adicionar função
 # Context: server_tag
 profiles-server-tag-server = servidor
 # Context: server_tag
@@ -2254,6 +2276,12 @@ screen-body-include-the-pointer-in-the-shared-video = Inclua o ponteiro no víde
 # Context: body
 screen-body-quality = Qualidade
 # Context: body
+screen-body-source = Fonte
+# Context: body
+screen-preview-paused-title = Sua transmissão ainda está ativa!
+# Context: body
+screen-preview-paused-body = Pausamos esta prévia para economizar recursos.
+# Context: body
 screen-body-quality-selection-does-not-require-nitro = A seleção de qualidade não requer Nitro.
 # Context: body
 screen-body-refresh = Atualizar
@@ -2265,6 +2293,8 @@ screen-body-send-what-your-mac-plays-along-with-the-screen-serein = Envie o que 
 screen-body-share-sound-from-other-apps-even-when-sharing-one-window = Compartilhe sons de outros aplicativos, mesmo ao compartilhar uma janela. O áudio do próprio Serein foi deixado de fora.
 # Context: body
 screen-body-share-system-audio = Compartilhe o áudio do sistema
+# Context: body
+screen-body-share-the-shared-apps-sound-or-other-apps-for-a-screen = Compartilhe o som do app compartilhado, ou o de todos os outros apps ao compartilhar uma tela. O áudio do próprio Serein fica de fora.
 # Context: body
 screen-body-show-cursor = Mostrar cursor
 # Context: body
@@ -2395,8 +2425,6 @@ search-pane-close = Fechar
 search-pane-hide-matching-text-highlight = Ocultar destaque de texto correspondente
 # Context: pane
 search-pane-indexing-is-incomplete-results-may-be-missing = A indexação está incompleta; os resultados podem estar faltando.
-# Context: pane
-search-pane-looking-for-matching-messages = Procurando mensagens correspondentes.
 # Context: pane
 search-pane-messages-are-unavailable-while-disconnected-or-without-channel-access = As mensagens ficam indisponíveis enquanto você está desconectado ou sem acesso ao canal.
 # Context: pane
@@ -3003,6 +3031,7 @@ server-menu-header-reconnect-to-manage-this-server = Reconecte-se para gerenciar
 server-menu-header-server-menu = Menu do servidor
 # Context: leave_item
 server-menu-leave-item-leave-server = Sair do servidor
+server-menu-copy-id-item-copy-server-id = Copiar ID do servidor
 # Context: read_item
 server-menu-read-item-mark-as-read = Marcar como lido
 # Context: all_read_item
@@ -3082,6 +3111,7 @@ server-roles-list-default-permissions-everyone-applies-to-all-server-members = P
     @todos · aplica-se a todos os membros do servidor
 # Context: list
 server-roles-list-delete-role = Excluir função
+server-roles-list-copy-role-id = Copiar ID do cargo
 # Context: list
 server-roles-list-edit-role = Editar função
 # Context: list
@@ -3179,7 +3209,7 @@ server-settings-engagement-default-notification-settings = Configurações de no
 # Context: engagement
 server-settings-engagement-display-activity-feed-in-this-server = Exibir feed de atividades neste servidor
 # Context: engagement
-server-settings-engagement-engagement = Noivado
+server-settings-engagement-engagement = Engajamento
 # Context: engagement
 server-settings-engagement-inactive-channel = Canal inativo
 # Context: engagement
@@ -3215,7 +3245,7 @@ server-settings-page-body-reload-server-settings = Recarregar configurações do
 # Context: label
 server-settings-page-emoji = Emoji
 # Context: label
-server-settings-page-engagement = Noivado
+server-settings-page-engagement = Engajamento
 # Context: label
 server-settings-page-integrations = Integrações
 # Context: label
@@ -3454,12 +3484,6 @@ settings-activity-reading-programs = Lendo programas em execução…
 settings-activity-no-matching-programs = Nenhum programa correspondente está em execução.
 # Context: activity_settings
 settings-activity-add-game = Adicionar jogo
-# Context: appearance_menu
-settings-appearance-menu-display = Mostrar
-# Context: appearance_menu
-settings-appearance-menu-mode = Modo
-# Context: appearance_menu
-settings-appearance-menu-theme = Tema
 # Context: appearance_settings
 settings-appearance-settings-accent = Sotaque
 # Context: appearance_settings
@@ -3587,6 +3611,8 @@ slash-commands-composer-choose-a-different-command = escolha um comando diferent
 slash-commands-composer-command-unavailable-your-arguments-are-kept = Comando indisponível. Seus argumentos são mantidos.
 # Context: footer
 slash-commands-footer-refresh-application-commands = Atualizar comandos do aplicativo
+# Context: list
+slash-commands-list-loading-application-commands = Carregando comandos de aplicativos…
 
 ## crates/ui/src/stickers.rs
 # Context: message
@@ -3859,6 +3885,10 @@ timeline-message-actions-delete-message = Excluir mensagem…
 timeline-message-actions-edit-message = Editar mensagem
 # Context: message_actions
 timeline-message-actions-extensions = Extensões
+# Context: menu
+extensions-ui-menu-group-user = Usuário
+# Context: menu
+extensions-ui-menu-group-conversation = Conversa
 # Context: message_actions
 timeline-message-actions-forward = Encaminhar
 # Context: message_actions
@@ -3908,6 +3938,8 @@ timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again =
 timeline-show-with-scroll-loading-messages = Carregando mensagens…
 # Context: show_with_scroll
 timeline-show-with-scroll-message-deleted = Mensagem excluída
+# Context: show_with_scroll
+timeline-show-with-scroll-message-blocked = Mensagem bloqueada
 # Context: show_with_scroll
 timeline-show-with-scroll-message-history-is-unavailable-with-current-permission-information = O histórico de mensagens não está disponível com as informações de permissão atuais.
 # Context: show_with_scroll
@@ -4080,6 +4112,10 @@ verification-show-one-quick-check = Uma verificação rápida
 verification-show-verification-required = Verificação necessária
 # Context: show
 verification-show-verify = Verificar
+# Context: show
+verification-show-safer-in-the-official-discord-app = É mais seguro concluir esta verificação no aplicativo oficial do Discord. Após uma verificação resolvida no Serein, o Discord pode pedir que contas recentes verifiquem um número de telefone.
+# Context: show
+verification-show-open-discord = Abrir o Discord
 
 ## crates/ui/src/video.rs
 # Context: show_player
@@ -4136,8 +4172,6 @@ voice-device-combo-device-unavailable = Dispositivo indisponível
 voice-device-default = Padrão do sistema
 # Context: frame
 voice-frame-open-voice = Voz aberta
-# Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% é o nível original. Níveis mais altos podem distorcer.
 # Context: labels
 voice-labels-choose-camera = Escolha a câmera
 # Context: live_badge
@@ -4239,12 +4273,6 @@ voice-voice-participant-muted-by-server = Silenciado pelo servidor
 # Context: voice_participant
 voice-voice-participant-muted-for-you-on-this-device = Desativado para você neste dispositivo
 # Context: voice_popup_content
-voice-voice-popup-content-choose-an-algorithm-in-all-voice-settings = Escolha um algoritmo em todas as configurações de voz.
-# Context: voice_popup_content
-voice-voice-popup-content-deafen-turns-off-incoming-audio-and-mutes-your-microphone-with = Deafen desliga o áudio recebido e silencia o microfone com ele.
-# Context: voice_popup_content
-voice-voice-popup-content-hold-your-configured-shortcut-when-you-want-to-speak = Segure o atalho configurado quando quiser falar.
-# Context: voice_popup_content
 voice-voice-popup-content-install-a-voice-enabled-build-to-use-these-controls = Instale uma versão habilitada para voz para usar esses controles.
 # Context: voice_popup_content
 voice-voice-popup-content-microphone = Microfone
@@ -4292,6 +4320,10 @@ voice-voice-processing-controls-only-transmit-sound-above-this-level-lower-value
 voice-voice-processing-controls-open-microphone-mute-and-push-to-talk-still-apply = Microfone aberto. Silenciar e apertar para falar ainda se aplicam.
 # Context: voice_processing_controls
 voice-voice-processing-controls-push-to-talk = Empurre para falar
+# Context: voice_processing_controls
+voice-voice-processing-controls-confirm-before-switching-calls = Confirmar antes de trocar de chamada
+# Context: voice_processing_controls
+voice-voice-processing-controls-ask-before-leaving-your-current-call-to-join-another = Perguntar antes de sair da chamada atual para entrar em outra.
 # Context: voice_processing_controls
 voice-voice-processing-controls-reduce-speaker-audio-picked-up-by-your-microphone = Reduza o áudio do alto-falante captado pelo seu microfone.
 # Context: voice_processing_controls
@@ -4505,6 +4537,8 @@ voice-recipient-ringing = Chamando…
 voice-recipient-not-in-call = Fora da chamada
 reconnect-now = Reconectar agora
 
+message-preview-limit = Esta mensagem excede o limite do layout de texto nativo.
+
 voice-call-moved-to-another-client = A sessão de chamada deste dispositivo foi substituída
 
 server-settings-page-safety = Configuração de segurança
@@ -4599,6 +4633,11 @@ profiles-board-empty = No games on this board yet.
 profiles-board-show-more = Show more
 profiles-board-show-less = Show less
 profiles-activity-empty = Nenhuma atividade compartilhada.
+profiles-in-voice-server = em { $server }
+profiles-in-voice-join = Entrar
+profiles-in-voice-joined = Você já está neste canal de voz.
+profiles-in-voice-failed = Dispense a chamada que falhou e entre novamente.
+profiles-in-voice-unavailable = Não é possível entrar neste canal de voz agora.
 profiles-mutuals-empty = Nothing to show here.
 
 reading-double-click-reaction = Double-click reaction
@@ -4869,6 +4908,7 @@ profiles-status-clear = Limpar status
 send-throttled-title = Calma aí, apimentado demais
 send-throttled-body = Você está enviando mensagens rápido demais!
 send-throttled-dismiss = Entrar na zona de calma
+slowmode-enabled = O modo lento está ativado
 profiles-private-profile = Perfil privado
 profiles-private-notice = O perfil de { $name } é privado, então algumas informações estão ocultas. Envie um pedido de amizade para ver mais.
 settings-cosmetics-name-styles = Estilos de nome
@@ -4887,3 +4927,42 @@ new-message-hint = Adicione amigos para iniciar uma mensagem direta ou um grupo.
 new-message-no-people-found = Ninguém corresponde a essa pesquisa.
 new-message-create = Criar mensagem
 new-message-cancel = Cancelar
+# Context: moderation
+moderation-menu-timeout = Colocar { $name } de castigo
+# Context: moderation
+moderation-menu-kick = Expulsar { $name }
+# Context: moderation
+moderation-menu-ban = Banir { $name }
+# Context: moderation
+moderation-timeout-detail = A pessoa não poderá enviar mensagens, reagir nem entrar em canais de voz até o castigo terminar.
+# Context: moderation
+moderation-kick-detail = A pessoa poderá voltar com um novo convite.
+# Context: moderation
+moderation-ban-detail = A pessoa não poderá voltar até que o banimento seja removido.
+# Context: moderation
+moderation-duration-60-seconds = 60 segundos
+# Context: moderation
+moderation-remove-timeout = Remover castigo
+# Context: moderation
+moderation-delete-history = Excluir histórico de mensagens
+# Context: moderation
+moderation-delete-none = Não excluir nada
+# Context: moderation
+moderation-delete-hour = Última hora
+# Context: moderation
+moderation-delete-day = Últimas 24 horas
+# Context: moderation
+moderation-delete-week = Últimos 7 dias
+# Context: moderation
+moderation-confirm-timeout = Castigar
+# Context: moderation
+moderation-confirm-ban = Banir
+
+## crates/ui/src/interface_ui.rs
+# Context: interface_tree
+interface-ui-empty = Este plug-in ainda não tem nada para mostrar.
+
+group-add-title = Adicionar amigos à DM
+group-add-subtitle = Escolha um amigo para adicionar a este grupo.
+group-add-full = Este grupo atingiu o limite de 10 pessoas.
+group-add-confirm = Adicionar amigo

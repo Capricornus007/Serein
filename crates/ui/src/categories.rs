@@ -8,7 +8,7 @@ use model::{Channel, Id, Shortcut};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Voice and stage channels keep a separate position list, drawn below other channels.
-fn voice_lane(kind: u8) -> bool {
+pub(super) fn voice_lane(kind: u8) -> bool {
 	matches!(kind, 2 | 13)
 }
 
@@ -46,6 +46,7 @@ enum CachedRow {
 struct CacheKey {
 	generation: u64,
 	revision: u64,
+	category_activity: u64,
 	gateway_connected: bool,
 	guild: Option<Id>,
 	selected: Option<Id>,
@@ -59,6 +60,12 @@ struct CacheKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChannelDrag(Id);
+
+#[derive(Clone, Copy)]
+struct PinnedDmDrag {
+	channel: Id,
+	generation: u64,
+}
 
 #[derive(Clone, Copy)]
 struct DropRow {
@@ -208,10 +215,33 @@ fn drop_move(
 pub(super) struct Cache {
 	key: Option<CacheKey>,
 	rows: Vec<CachedRow>,
+	/// Listed text conversations in sidebar order, for previous/next channel shortcuts.
+	order: Vec<Id>,
 }
 impl Cache {
 	pub(super) fn invalidate(&mut self) {
 		self.key = None;
+	}
+
+	/// The listed conversation before or after `from` that passes `wanted`, wrapping around.
+	/// From outside the list, the first or last one.
+	pub(super) fn step(
+		&self,
+		from: Option<Id>,
+		forward: bool,
+		wanted: impl Fn(Id) -> bool,
+	) -> Option<Id> {
+		let len = self.order.len();
+		let start = from.and_then(|id| self.order.iter().position(|current| *current == id));
+		(1..=len)
+			.map(|offset| match (start, forward) {
+				(Some(start), true) => (start + offset) % len,
+				(Some(start), false) => (start + len - offset) % len,
+				(None, true) => offset - 1,
+				(None, false) => len - offset,
+			})
+			.map(|index| self.order[index])
+			.find(|id| Some(*id) != from && wanted(*id))
 	}
 }
 
@@ -271,7 +301,10 @@ fn rows_at<'a>(
 	let category_ids: BTreeSet<_> = categories.iter().map(|c| c.id).collect();
 	let mut groups: BTreeMap<Option<Id>, Vec<&Channel>> = BTreeMap::new();
 	let admitted = |c: &Channel| {
-		scope.admits(c, state) && (show_hidden || state.can_view(c.id)) && !roster.lifted(c.id)
+		scope.admits(c, state)
+			&& (show_hidden || state.can_view(c.id))
+			&& !roster.lifted(c.id)
+			&& state.channel_listed(c)
 	};
 	// Threads appear only beneath their parents, following Discord's relevance rules.
 	let mut threads = guild.map_or_else(BTreeMap::new, |guild| {
@@ -294,10 +327,7 @@ fn rows_at<'a>(
 			group.sort_unstable_by_key(|c| std::cmp::Reverse((state.channel_activity(c), c.id)));
 		}
 	}
-	let append = |channel: &'a Channel, slot: Slot, hidden: bool, rows: &mut Vec<Row<'a>>| {
-		if hidden {
-			return;
-		}
+	let append = |channel: &'a Channel, slot: Slot, rows: &mut Vec<Row<'a>>| {
 		rows.push(Row::Channel(channel, slot, false));
 		rows.extend(
 			threads
@@ -334,26 +364,31 @@ fn rows_at<'a>(
 	for section in roster.sections() {
 		rows.push(Row::Heading(section.heading));
 		for channel in &section.channels {
-			append(channel, Slot::Roster(section.kind), false, &mut rows);
+			append(channel, Slot::Roster(section.kind), &mut rows);
 		}
 	}
 	let mut tree = Vec::new();
 	for channel in groups.remove(&None).unwrap_or_default() {
-		append(channel, Slot::Tree, false, &mut tree);
+		append(channel, Slot::Tree, &mut tree);
 	}
 	for category in categories {
 		let children = groups.remove(&Some(category.id)).unwrap_or_default();
-		if !show_hidden && children.is_empty() {
+		// Opt-in mode drops a category with nothing listed even while showing hidden ones.
+		if children.is_empty() && (!show_hidden || !state.channel_listed(category)) {
 			continue;
 		}
 		tree.push(Row::Category(category, count(&children)));
+		let collapsed = collapsed.contains(&category.id);
 		for channel in children {
-			append(
-				channel,
-				Slot::Tree,
-				collapsed.contains(&category.id),
-				&mut tree,
-			);
+			if !collapsed {
+				append(channel, Slot::Tree, &mut tree);
+			} else if matches!(channel.kind, 0 | 5 | 15 | 16)
+				&& state.can_view(channel.id)
+				&& !state.muted_for_guild_rail(channel)
+				&& crate::notifications::row_activity(state, channel, true).0
+			{
+				tree.push(Row::Channel(channel, Slot::Tree, false));
+			}
 		}
 	}
 	// Home keeps its heading even with no unpinned DMs: it carries the New Message action.
@@ -369,9 +404,10 @@ fn category_header(
 	ui: &mut egui::Ui,
 	id: impl egui::AsIdSalt,
 	name: &str,
-	count: usize,
+	// `None` leaves the count out of the tooltip and accessible label.
+	count: Option<usize>,
 	collapsed: bool,
-	row_height: f32,
+	(row_height, text_size): (f32, f32),
 	draggable: bool,
 ) -> egui::Response {
 	let colors = design::palette(ui);
@@ -406,8 +442,8 @@ fn category_header(
 		color,
 	);
 	let mut job = egui::text::LayoutJob::simple_singleline(
-		name.to_uppercase(),
-		egui::FontId::new(12.0, crate::design::semibold_family(ui.ctx())),
+		crate::emoji::presentation(name).to_uppercase(),
+		egui::FontId::new(text_size, crate::design::semibold_family(ui.ctx())),
 		color,
 	);
 	job.wrap.max_width = (rect.width() - 24.0).max(10.0);
@@ -421,11 +457,19 @@ fn category_header(
 	ui.painter()
 		.with_clip_rect(label_rect)
 		.galley(label_rect.min, label, color);
+	let counted = |separator: &str| {
+		count.map_or_else(String::new, |count| {
+			format!(
+				"{separator}{count} {}",
+				crate::i18n::translate("categories-category-header-channels")
+			)
+		})
+	};
 	let response = response.on_hover_text_with(|| {
 		format!(
-			"{name} {} · {count} {} · {}",
+			"{name} {}{} · {}",
 			crate::i18n::translate("categories-category-header-category"),
-			crate::i18n::translate("categories-category-header-channels"),
+			counted(" · "),
 			crate::i18n::translate_if_key(if collapsed {
 				"categories-category-header-expand"
 			} else {
@@ -438,14 +482,14 @@ fn category_header(
 			egui::Role::Button,
 			true,
 			format!(
-				"{name} {}, {}, {count} {}",
+				"{name} {}, {}{}",
 				crate::i18n::translate("categories-category-header-category"),
 				crate::i18n::translate_if_key(if collapsed {
 					"categories-category-header-collapsed"
 				} else {
 					"categories-category-header-expanded"
 				}),
-				crate::i18n::translate("categories-category-header-channels")
+				counted(", ")
 			),
 		)
 	});
@@ -507,6 +551,8 @@ fn shelf_row(rows: &[CachedRow], index: usize) -> bool {
 
 /// Thread rows start after the spine's elbow, aligned under their parent's name.
 const THREAD_INDENT: f32 = 26.0;
+/// Height of a server channel row; a server banner holds whole rows of it.
+pub(super) const CHANNEL_ROW: f32 = 34.0;
 
 /// The tree line from the parent's icon: a rounded elbow into this thread, continuing
 /// down when another thread follows.
@@ -576,6 +622,8 @@ fn kind_label(kind: u8) -> &'static str {
 }
 
 impl MessagingUi {
+	/// Draws the conversation or channel sidebar for the current server or Home, with its
+	/// categories, request groups and voice participants, and returns a channel to open.
 	pub(super) fn channel_list(&mut self, ui: &mut egui::Ui, state: &mut State) -> Option<Id> {
 		let voice_users = crate::profiles::voice_users(state);
 		let language = self.language;
@@ -588,6 +636,13 @@ impl MessagingUi {
 		let key = CacheKey {
 			generation: state.generation,
 			revision: state.channel_list_revision(),
+			category_activity: if self.guild.is_some()
+				&& !self.channel_preferences.collapsed_categories.is_empty()
+			{
+				state.category_activity_revision()
+			} else {
+				0
+			},
 			gateway_connected: state.gateway_connected,
 			guild: self.guild,
 			selected: state.selected,
@@ -664,7 +719,7 @@ impl MessagingUi {
 			}
 			let mut participants = BTreeMap::<Id, Vec<_>>::new();
 			for entry in &state.voice.roster {
-				if Some(entry.guild) == self.guild && state.can_view(entry.channel) {
+				if Some(entry.guild) == self.guild {
 					participants.entry(entry.channel).or_default().push(entry);
 				}
 			}
@@ -679,6 +734,14 @@ impl MessagingUi {
 					rows.extend(entries.into_iter().map(Row::Participant));
 				}
 			}
+			// Rosters lift their channels out of the tree, so each id appears once.
+			self.channel_cache.order.clear();
+			self.channel_cache
+				.order
+				.extend(rows.iter().filter_map(|row| match row {
+					Row::Channel(channel, ..) if !voice_lane(channel.kind) => Some(channel.id),
+					_ => None,
+				}));
 			let participants: BTreeMap<_, _> = state
 				.voice
 				.roster
@@ -713,17 +776,28 @@ impl MessagingUi {
 			ui.label(RichText::new(language.text("no-conversations")).color(colors.muted));
 		}
 		let dm_list = self.guild.is_none();
-		let row_height = if dm_list { 44.0 } else { 34.0 };
+		let row_height = if dm_list { 44.0 } else { CHANNEL_ROW };
+		let text_scale = f32::from(self.text_sizes.channels) / 100.0;
+		let name_size = 15.0 * text_scale;
 		// An empty DM remainder still gets its "no conversations" line under the heading.
 		let empty_dms = dm_list
 			&& matches!(
 				self.channel_cache.rows.last(),
 				None | Some(CachedRow::Heading(Heading::DirectMessages))
 			);
-		let row_count = self.channel_cache.rows.len() + usize::from(empty_dms);
+		// A server banner's rows and Browse Channels lead the list and scroll with it.
+		let banner_rows = self.banner_rows;
+		let browse = self
+			.guild
+			.filter(|guild| state.channel_list_opt_in(*guild) == Some(true));
+		let row_count = self.channel_cache.rows.len()
+			+ usize::from(empty_dms)
+			+ banner_rows
+			+ usize::from(browse.is_some());
 		let previous_spacing = ui.spacing().item_spacing.y;
 		ui.spacing_mut().item_spacing.y = 0.0;
 		let mut drop_rows = Vec::new();
+		let mut pinned_rows = Vec::new();
 		let output = self
 			.scroll
 			.attach(
@@ -732,7 +806,82 @@ impl MessagingUi {
 				egui::ScrollArea::vertical().auto_shrink([false, false]),
 			)
 			.show_rows(ui, row_height, row_count, |ui, range| {
+				let dragging = if dm_list {
+					egui::DragAndDrop::payload::<PinnedDmDrag>(ui.ctx())
+						.is_some_and(|drag| drag.generation == state.generation)
+				} else {
+					egui::DragAndDrop::payload::<ChannelDrag>(ui.ctx()).is_some()
+				};
+				let viewport = ui.clip_rect();
+				if dragging
+					&& let Some(pointer) = ui.ctx().pointer_hover_pos()
+					&& viewport.contains(pointer)
+				{
+					let edge = 28.0_f32.min(viewport.height() / 2.0);
+					let delta = if pointer.y < viewport.top() + edge {
+						8.0
+					} else if pointer.y > viewport.bottom() - edge {
+						-8.0
+					} else {
+						0.0
+					};
+					if delta != 0.0 {
+						ui.scroll_with_delta_animation(
+							egui::vec2(0.0, delta),
+							egui::style::ScrollAnimation::none(),
+						);
+						ui.ctx()
+							.request_repaint_after(std::time::Duration::from_millis(16));
+					}
+				}
 				for index in range {
+					let Some(mut index) = index.checked_sub(banner_rows) else {
+						ui.allocate_exact_size(
+							egui::vec2(ui.available_width(), row_height),
+							egui::Sense::hover(),
+						);
+						continue;
+					};
+					if let Some(guild) = browse {
+						if index == 0 {
+							let response = ui
+								.scope(|ui| {
+									ui.spacing_mut().button_padding = egui::vec2(36.0, 8.0);
+									ui.add(
+										egui::Button::new(())
+											.left_text(
+												design::medium(
+													ui,
+													crate::i18n::translate("channel-browser-title"),
+													15.0,
+												)
+												.color(colors.muted),
+											)
+											.min_size(egui::vec2(ui.available_width(), 34.0))
+											.frame_when_inactive(false)
+											.corner_radius(4),
+									)
+								})
+								.inner;
+							crate::icons::paint(
+								ui.painter(),
+								crate::icons::Icon::Search,
+								egui::Rect::from_center_size(
+									egui::pos2(
+										response.rect.left() + 18.0,
+										response.rect.center().y,
+									),
+									egui::Vec2::splat(18.0),
+								),
+								colors.muted,
+							);
+							if response.clicked() {
+								self.channel_browser.open(state, guild);
+							}
+							continue;
+						}
+						index -= 1;
+					}
 					let Some(row) = self.channel_cache.rows.get(index).copied() else {
 						ui.label(
 							RichText::new(language.text("no-conversations")).color(colors.muted),
@@ -753,25 +902,33 @@ impl MessagingUi {
 							}
 						}
 						CachedRow::Requests(count, collapsed) => {
+							// A plugin may hide request counts: badge, tooltip and label alike.
+							let hidden = crate::interface_tweaks::on(
+								ui.ctx(),
+								extensions::InterfaceTweak::HiddenRequestCounts,
+							);
 							let response = category_header(
 								ui,
 								"message-requests",
 								&crate::i18n::translate(Heading::MessageRequests.key()),
-								count,
+								(!hidden).then_some(count),
 								collapsed,
-								row_height,
+								(row_height, 12.0 * text_scale),
 								false,
 							);
-							// The count stays visible while folded, so a hidden list still reports.
-							crate::notifications::badge(
-								ui,
-								egui::pos2(
-									response.rect.right() - 16.0,
-									response.rect.bottom() - 13.0,
-								),
-								u32::try_from(count).unwrap_or(u32::MAX),
-								colors.sidebar,
-							);
+							// The count stays visible while folded, so a hidden list still reports,
+							// unless a plugin hides request counts.
+							if !hidden {
+								crate::notifications::badge(
+									ui,
+									egui::pos2(
+										response.rect.right() - 16.0,
+										response.rect.bottom() - 13.0,
+									),
+									u32::try_from(count).unwrap_or(u32::MAX),
+									colors.sidebar,
+								);
+							}
 							if response.clicked() {
 								self.message_requests_collapsed = !collapsed;
 								self.channel_cache.key = None;
@@ -801,9 +958,9 @@ impl MessagingUi {
 								ui,
 								category.id,
 								&category.name,
-								count,
+								Some(count),
 								collapsed,
-								row_height,
+								(row_height, 12.0 * text_scale),
 								draggable,
 							);
 							if draggable && response.drag_started_by(egui::PointerButton::Primary) {
@@ -841,6 +998,9 @@ impl MessagingUi {
 						}
 						CachedRow::Channel(channel, slot, nested) => {
 							let channel = &state.channels[channel];
+							let draggable_pin = shortcuts_available
+								&& slot == Slot::Roster(Shortcut::Pinned)
+								&& state.can_view(channel.id);
 							let draggable = slot == Slot::Tree
 								&& !nested && !state.channel_action_pending()
 								&& state.can_manage_channel(channel.id);
@@ -907,6 +1067,9 @@ impl MessagingUi {
 								if response.clicked() {
 									selected = Some(channel.id);
 								}
+								if response.double_clicked() {
+									self.voice_join = Some(channel.id);
+								}
 								paint_shelf_rule(
 									ui,
 									response.rect,
@@ -937,7 +1100,7 @@ impl MessagingUi {
 									ui.allocate_exact_size(
 										egui::vec2(ui.available_width(), row_height),
 										if enabled || channel.guild.is_some() {
-											if draggable {
+											if draggable || draggable_pin {
 												egui::Sense::click_and_drag()
 											} else {
 												egui::Sense::click()
@@ -951,6 +1114,15 @@ impl MessagingUi {
 							let row = rect.shrink2(egui::vec2(0.0, 1.0));
 							if draggable && response.drag_started_by(egui::PointerButton::Primary) {
 								response.dnd_set_drag_payload(ChannelDrag(channel.id));
+							}
+							if draggable_pin {
+								pinned_rows.push((channel.id, rect));
+								if response.drag_started_by(egui::PointerButton::Primary) {
+									response.dnd_set_drag_payload(PinnedDmDrag {
+										channel: channel.id,
+										generation: state.generation,
+									});
+								}
 							}
 							if slot == Slot::Tree && !nested {
 								drop_rows.push(DropRow {
@@ -1119,6 +1291,7 @@ impl MessagingUi {
 											&avatar,
 											state,
 											user,
+											crate::user_menu::Place::Conversation(channel.id),
 											&mut self.profile,
 											&mut self.user_action,
 											Some(ShortcutView::new(
@@ -1165,7 +1338,9 @@ impl MessagingUi {
 									),
 								);
 							}
-							let mut label = String::from(state.conversation_name(channel));
+							let mut label =
+								crate::emoji::presentation(state.conversation_name(channel))
+									.into_owned();
 							if !enabled && visible {
 								label.push_str(" · unavailable");
 							}
@@ -1191,12 +1366,15 @@ impl MessagingUi {
 								direct_user.is_some_and(|user| voice_users.contains(&user.id));
 							let mut show_name = |ui: &mut egui::Ui| {
 								ui.allocate_ui_with_layout(
-									egui::vec2(ui.available_width(), 18.0),
+									egui::vec2(ui.available_width(), 18.0_f32.max(name_size + 2.0)),
 									egui::Layout::left_to_right(egui::Align::Center),
 									|ui| {
 										ui.spacing_mut().item_spacing.x = 5.0;
 										if let Some(user) = direct_user {
-											let server_tag = user.primary_guild.as_deref();
+											let server_tag = user
+												.primary_guild
+												.as_deref()
+												.filter(|_| !self.avatars.cosmetics.hide_clan_tags);
 											let trailing =
 												crate::profiles::server_tag_width(ui, server_tag)
 													+ if server_tag.is_some() { 5.0 } else { 0.0 };
@@ -1205,7 +1383,7 @@ impl MessagingUi {
 													ui,
 													user,
 													&label,
-													15.0,
+													name_size,
 													(name_color, None, colors.sidebar),
 													egui::Sense::hover(),
 													trailing,
@@ -1222,7 +1400,7 @@ impl MessagingUi {
 										} else {
 											ui.add(
 												egui::Label::new(
-													design::medium(ui, &label, 15.0)
+													design::medium(ui, &label, name_size)
 														.color(name_color),
 												)
 												.truncate()
@@ -1338,7 +1516,14 @@ impl MessagingUi {
 								);
 							}
 							if let Some(glyph) = glyph {
-								channel_marks::paint(ui.painter(), access, row, glyph, name_color);
+								channel_marks::paint(
+									ui.painter(),
+									access,
+									row,
+									glyph,
+									name_color,
+									true,
+								);
 							}
 							let response = response.on_hover_text_with(|| {
 								format!(
@@ -1384,6 +1569,7 @@ impl MessagingUi {
 									&response,
 									state,
 									user,
+									crate::user_menu::Place::Conversation(channel.id),
 									&mut self.profile,
 									&mut self.user_action,
 									Some(ShortcutView::new(
@@ -1416,6 +1602,25 @@ impl MessagingUi {
 					}
 				}
 			});
+		self.channel_list_view = Some((output.inner_rect, output.state.unclamped_offset().y));
+		if let Some(drag) = egui::DragAndDrop::payload::<PinnedDmDrag>(ui.ctx())
+			&& drag.generation == state.generation
+			&& let Some(pointer) = ui.ctx().pointer_hover_pos()
+			&& output.inner_rect.contains(pointer)
+			&& let Some(&(target, rect)) =
+				pinned_rows.iter().find(|(_, rect)| rect.contains(pointer))
+			&& drag.channel != target
+		{
+			let after = pointer.y >= rect.center().y;
+			let y = if after { rect.bottom() } else { rect.top() };
+			ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+			ui.painter()
+				.hline(rect.x_range(), y, (3.0, colors.positive));
+			if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
+				egui::DragAndDrop::take_payload::<PinnedDmDrag>(ui.ctx());
+				self.reorder_pinned(state, drag.channel, target, after);
+			}
+		}
 		if let Some(source) = egui::DragAndDrop::payload::<ChannelDrag>(ui.ctx())
 			&& let Some(pointer) = ui.ctx().pointer_hover_pos()
 			&& output.inner_rect.contains(pointer)
@@ -1455,22 +1660,6 @@ impl MessagingUi {
 						shifts: change.shifts,
 					},
 				));
-			}
-		}
-		if egui::DragAndDrop::payload::<ChannelDrag>(ui.ctx()).is_some()
-			&& let Some(pointer) = ui.ctx().pointer_hover_pos()
-		{
-			let direction = if pointer.y < output.inner_rect.top() + 28.0 {
-				1.0
-			} else if pointer.y > output.inner_rect.bottom() - 28.0 {
-				-1.0
-			} else {
-				0.0
-			};
-			if direction != 0.0 {
-				ui.scroll_with_delta(egui::vec2(0.0, direction * 8.0));
-				ui.ctx()
-					.request_repaint_after(std::time::Duration::from_millis(16));
 			}
 		}
 		if let Some(guild) = self.guild {
@@ -1742,6 +1931,83 @@ mod tests {
 	}
 
 	#[test]
+	fn collapsed_category_reveals_only_the_unread_channel_until_acknowledged() {
+		use client_core::{Envelope, Event, read_state};
+		let mut state = test_support::demo_state();
+		state.guilds[0].id = Id(100);
+		state.channels = vec![
+			channel(4, 4, 0, None),
+			channel(7, 0, 0, Some(Id(4))),
+			channel(9, 0, 1, Some(Id(4))),
+		];
+		state.invalidate_navigation();
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		let apply = |state: &mut State, event| {
+			state.apply(Envelope {
+				generation: state.generation,
+				event,
+			})
+		};
+		apply(
+			&mut state,
+			Event::ReadState(read_state::Event::Snapshot {
+				entries: Some(vec![(Id(7), Some(Id(1000)), 0), (Id(9), Some(Id(1000)), 0)]),
+				version: Some(2),
+				partial: false,
+			}),
+		);
+		let mut view = MessagingUi {
+			guild: Some(Id(100)),
+			channel_preferences: model::ChannelPreferences {
+				collapsed_categories: vec![Id(4)],
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let ctx = egui::Context::default();
+		let frame = |view: &mut MessagingUi, state: &mut State| {
+			ctx.run_ui(egui::RawInput::default(), |ui| {
+				view.channel_list(ui, state);
+			})
+			.drop_without_applying_deltas();
+		};
+		frame(&mut view, &mut state);
+		assert!(view.channel_cache.order.is_empty());
+		apply(
+			&mut state,
+			Event::Message(test_support::message(1001, Id(7))),
+		);
+		frame(&mut view, &mut state);
+		assert_eq!(view.channel_cache.order, [Id(7)]);
+		let key = view.channel_cache.key;
+		apply(
+			&mut state,
+			Event::Message(test_support::message(1003, Id(7))),
+		);
+		frame(&mut view, &mut state);
+		assert!(
+			view.channel_cache.key == key,
+			"already-unread traffic keeps the row cache"
+		);
+		apply(
+			&mut state,
+			Event::ReadState(read_state::Event::Ack {
+				channel: Id(7),
+				message: Some(Id(1003)),
+				manual: false,
+				mention_count: Some(0),
+				version: Some(3),
+			}),
+		);
+		frame(&mut view, &mut state);
+		assert!(view.channel_cache.order.is_empty());
+		assert!(view.channel_preferences.category_collapsed(Id(4)));
+	}
+
+	#[test]
 	fn shortcuts_survive_collapsed_categories_without_duplicates_or_orphan_threads() {
 		let mut state = test_support::demo_state();
 		state.guilds[0].id = Id(100);
@@ -1786,6 +2052,23 @@ mod tests {
 				!matches!(row, Row::Channel(c, Slot::Tree, _) if matches!(c.id, Id(7) | Id(9)))
 			}));
 		}
+		// Favorites follow the opt-in channel list like the rest of the sidebar.
+		state
+			.apply_notification_preferences(client_core::notifications::Event::Settings {
+				entries: vec![client_core::notifications::Setting {
+					overrides_known: true,
+					guild: Some(Id(100)),
+					channels: vec![(Id(7), None, None)],
+					flags: Some(client_core::channel_list::OPT_IN_CHANNELS_ON),
+					channel_flags: vec![(Id(7), client_core::channel_list::OPT_IN_ENABLED)],
+					..Default::default()
+				}],
+				replace: true,
+			})
+			.unwrap();
+		let roster = Roster::build(&state, &preferences, scope, false);
+		assert_eq!(roster.sections()[0].channels.len(), 1);
+		assert!(!roster.lifted(Id(9)));
 		state.permissions = Default::default();
 		assert!(
 			Roster::build(&state, &preferences, scope, false)
@@ -1795,6 +2078,8 @@ mod tests {
 	}
 	fn channel(id: u64, kind: u8, position: i32, parent_id: Option<Id>) -> Channel {
 		Channel {
+			user_limit: None,
+			slowmode: 0,
 			last_message: None,
 			id: Id(id),
 			guild: Some(Id(100)),
@@ -1978,6 +2263,112 @@ mod tests {
 	}
 
 	#[test]
+	fn dragging_a_pin_reorders_the_sidebar_and_marks_preferences_for_save() {
+		let mut state = test_support::demo_state();
+		let mut view = MessagingUi {
+			channel_preferences: model::ChannelPreferences {
+				pinned: vec![Id(29), Id(22)],
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let ctx = egui::Context::default();
+		let frame = |view: &mut MessagingUi, state: &mut State, events| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(360.0, 600.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.channel_list(ui, state);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+		frame(&mut view, &mut state, vec![]);
+		let scroll = view.channel_list_view.unwrap().0;
+		let position = |id, offset| {
+			let row = view.channel_cache.rows.iter().position(|row| {
+				matches!(row, CachedRow::Channel(index, Slot::Roster(Shortcut::Pinned), _) if state.channels[*index].id == id)
+			}).unwrap();
+			egui::pos2(scroll.center().x, scroll.top() + row as f32 * 44.0 + offset)
+		};
+		let source = position(Id(22), 24.0);
+		let target = position(Id(29), 10.0);
+		let button = |pos, pressed| egui::Event::PointerButton {
+			pos,
+			pressed,
+			button: egui::PointerButton::Primary,
+			modifiers: egui::Modifiers::NONE,
+		};
+		frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::PointerMoved(source)],
+		);
+		frame(&mut view, &mut state, vec![button(source, true)]);
+		frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::PointerMoved(target)],
+		);
+		assert!(egui::DragAndDrop::payload::<PinnedDmDrag>(&ctx).is_some());
+		frame(&mut view, &mut state, vec![button(target, false)]);
+		frame(&mut view, &mut state, vec![]);
+		assert_eq!(view.channel_preferences.pinned, [Id(22), Id(29)]);
+		assert!(view.channel_preferences_changed);
+		let shown_pins = view.channel_cache.rows.iter().filter_map(|row| match row {
+			CachedRow::Channel(index, Slot::Roster(Shortcut::Pinned), _) => {
+				Some(state.channels[*index].id)
+			}
+			_ => None,
+		});
+		assert!(shown_pins.eq([Id(22), Id(29)]));
+
+		for id in 50..75 {
+			let mut dm = channel(id, 3, 0, None);
+			dm.guild = None;
+			state.channels.push(dm);
+			view.channel_preferences.pinned.push(Id(id));
+		}
+		state.invalidate_navigation();
+		frame(&mut view, &mut state, vec![]);
+		let (viewport, start) = view.channel_list_view.unwrap();
+		egui::DragAndDrop::set_payload(
+			&ctx,
+			PinnedDmDrag {
+				channel: Id(22),
+				generation: state.generation,
+			},
+		);
+		let bottom = egui::pos2(viewport.center().x, viewport.bottom() - 8.0);
+		frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::PointerMoved(bottom)],
+		);
+		frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::PointerMoved(viewport.center())],
+		);
+		let down = view.channel_list_view.unwrap().1;
+		assert!(down > start);
+		let top = egui::pos2(viewport.center().x, viewport.top() + 8.0);
+		frame(&mut view, &mut state, vec![egui::Event::PointerMoved(top)]);
+		frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::PointerMoved(viewport.center())],
+		);
+		assert!(view.channel_list_view.unwrap().1 < down);
+	}
+
+	#[test]
 	fn direct_and_group_messages_follow_activity_together() {
 		let mut state = test_support::demo_state();
 		state.channels.retain(|c| c.guild.is_some());
@@ -2078,6 +2469,23 @@ mod tests {
 		});
 		assert_eq!(order(&state), [30, 32, 35, 31, 34, 33]);
 		assert_eq!(state.selected, Some(Id(30)));
+		let mut prefs = model::ChannelPreferences {
+			pinned: vec![Id(30), Id(32), Id(34)],
+			..Default::default()
+		};
+		assert!(!prefs.reorder_pinned(Id(30), Id(35), true));
+		assert!(prefs.reorder_pinned(Id(30), Id(34), true));
+		assert!(!prefs.reorder_pinned(Id(30), Id(34), true));
+		assert!(prefs.reorder_pinned(Id(34), Id(32), false));
+		let roster = Roster::build(&state, &prefs, Scope::Home, true);
+		let ordered = rows(&state, Scope::Home, &roster, &BTreeSet::new(), true, false)
+			.into_iter()
+			.filter_map(|row| match row {
+				Row::Channel(channel, ..) => Some(channel.id.0),
+				_ => None,
+			})
+			.collect::<Vec<_>>();
+		assert_eq!(ordered, [34, 32, 30, 35, 31, 33]);
 		state.channels.retain(|c| c.guild.is_some());
 		assert!(order(&state).is_empty());
 	}
@@ -2091,10 +2499,12 @@ mod tests {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 			}),
 			guilds: vec![model::Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				id: Id(100),
@@ -2260,10 +2670,12 @@ mod tests {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 			}),
 			guilds: vec![model::Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				id: Id(100),
@@ -2691,5 +3103,186 @@ mod tests {
 				.any(|(rect, fill)| *fill == hover_color && rect.contains(egui::pos2(20.0, 66.0))),
 			"row highlight must be painted when pointer hovers over the avatar widget"
 		);
+	}
+
+	#[test]
+	fn long_voice_channel_names_use_one_elided_row() {
+		fn find<'a>(shape: &'a egui::Shape, text: &str) -> Option<&'a egui::Galley> {
+			match shape {
+				egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+					Some(text_shape.galley.as_ref())
+				}
+				egui::Shape::Vec(children) => children.iter().find_map(|shape| find(shape, text)),
+				_ => None,
+			}
+		}
+
+		let long = "Quiet room with a deliberately long name that must not wrap";
+		let mut state = test_support::voice_demo_state();
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == Id(25))
+			.unwrap()
+			.name = long.into();
+		state.invalidate_navigation();
+		let mut view = MessagingUi {
+			guild: Some(Id(10)),
+			..Default::default()
+		};
+		let ctx = egui::Context::default();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(180.0, 1600.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				view.channel_list(ui, &mut state);
+			},
+		);
+		let galley = output
+			.shapes
+			.iter()
+			.find_map(|shape| find(&shape.shape, long))
+			.unwrap_or_else(|| {
+				let texts: Vec<_> = output
+					.shapes
+					.iter()
+					.filter_map(|shape| match &shape.shape {
+						egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+						_ => None,
+					})
+					.collect();
+				panic!("voice channel name missing; texts: {texts:?}");
+			});
+		let (elided, rows) = (galley.elided, galley.rows.len());
+		output.drop_without_applying_deltas();
+		assert!(elided, "long voice channel names should end in an ellipsis");
+		assert_eq!(rows, 1, "voice channel rows hold a single line");
+	}
+
+	#[test]
+	fn double_clicking_voice_row_joins_through_call_request() {
+		fn walk(shape: &egui::Shape, rows: &mut BTreeMap<String, egui::Pos2>) {
+			match shape {
+				egui::Shape::Text(text) => {
+					rows.insert(
+						text.galley.job.text.clone(),
+						text.pos + egui::vec2(4.0, 4.0),
+					);
+				}
+				egui::Shape::Vec(children) => children.iter().for_each(|s| walk(s, rows)),
+				_ => {}
+			}
+		}
+		let mut state = test_support::voice_demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		let limit = |state: &mut State, limit| {
+			let room = state.channels.iter_mut().find(|c| c.id == Id(37)).unwrap();
+			room.user_limit = limit;
+		};
+		limit(&mut state, None);
+		let mut view = MessagingUi {
+			guild: Some(Id(10)),
+			voice_available: true,
+			..Default::default()
+		};
+		let ctx = egui::Context::default();
+		let mut time = 0.0;
+		// Returns the channel row picked, call commands and row positions after one frame.
+		let mut frame = |view: &mut MessagingUi, state: &mut State, step, events| {
+			time += step;
+			let mut picked = None;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(280.0, 1600.0),
+					)),
+					time: Some(time),
+					events,
+					..Default::default()
+				},
+				|ui| picked = view.channel_list(ui, state),
+			);
+			let mut rows = BTreeMap::new();
+			for clipped in &output.shapes {
+				walk(&clipped.shape, &mut rows);
+			}
+			output.drop_without_applying_deltas();
+			let mut commands = Vec::new();
+			view.apply_voice_join(state, &mut commands);
+			(picked, commands, rows)
+		};
+		let mut click = |view: &mut MessagingUi, state: &mut State, name: &str, times| {
+			// Separate scenarios fall outside egui's double-click window.
+			let (_, _, rows) = frame(view, state, 1.0, vec![]);
+			let pos = rows[name];
+			frame(view, state, 0.05, vec![egui::Event::PointerMoved(pos)]);
+			let mut picked = None;
+			let mut commands = Vec::new();
+			for _ in 0..times {
+				for pressed in [true, false] {
+					let (row, sent, _) = frame(
+						view,
+						state,
+						0.05,
+						vec![egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						}],
+					);
+					picked = row.or(picked);
+					commands.extend(sent);
+				}
+			}
+			(picked, commands)
+		};
+
+		// A single click opens the channel without touching the call.
+		let (picked, commands) = click(&mut view, &mut state, "Quiet room", 1);
+		assert_eq!(picked, Some(Id(37)));
+		assert!(commands.is_empty() && view.voice_switch.is_none());
+
+		// From another call, a double-click still waits for the switch confirmation.
+		let (picked, commands) = click(&mut view, &mut state, "Quiet room", 2);
+		assert_eq!(picked, Some(Id(37)));
+		assert!(commands.is_empty() && view.voice_switch.is_some());
+		view.voice_switch = None;
+
+		// A full room refuses before any switch would leave the current call.
+		limit(&mut state, Some(2));
+		let (_, commands) = click(&mut view, &mut state, "Quiet room", 2);
+		assert!(commands.is_empty() && view.voice_switch.is_none());
+		limit(&mut state, None);
+
+		// Double-clicking the current call's channel is a no-op.
+		let (_, commands) = click(&mut view, &mut state, "Room 3,5", 2);
+		assert!(commands.is_empty() && view.voice_switch.is_none());
+
+		// Unavailable voice never joins.
+		view.voice_available = false;
+		state.voice.active = None;
+		let (_, commands) = click(&mut view, &mut state, "Quiet room", 2);
+		assert!(commands.is_empty() && view.voice_switch.is_none());
+
+		view.voice_available = true;
+		let (_, commands) = click(&mut view, &mut state, "Quiet room", 2);
+		assert!(matches!(
+			commands.as_slice(),
+			[client_core::Command::Voice(
+				client_core::voice::Command::Join {
+					channel: Id(37),
+					ring: false,
+					..
+				}
+			)]
+		));
 	}
 }

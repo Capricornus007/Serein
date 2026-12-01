@@ -119,6 +119,104 @@ pub enum ExtensionRequest {
 	},
 }
 
+const CONTEXT_ACTIONS: &str = "extension-context-actions";
+const CONTEXT_CHOICE: &str = "extension-context-choice";
+/// The session the published menu entries belong to, stored with a choice so that a choice
+/// made before an account or connection change is dropped instead of run for the new one.
+const CONTEXT_SESSION: &str = "extension-context-session";
+
+/// A plugin menu action chosen this frame, with what it was chosen on and for which session.
+type MenuChoice = (MenuAction, extensions::MenuTarget, ExtensionContext);
+
+/// Adds an "Extensions" submenu for `target` to a user, channel or server menu, when any
+/// enabled plugin declares an action for that menu. The choice is dispatched next frame.
+pub(crate) fn context_menu_items(ui: &mut egui::Ui, target: extensions::MenuTarget) {
+	context_menu_targets(ui, std::slice::from_ref(&target));
+}
+
+/// One "Extensions" submenu listing plugin actions for each of `targets` in order, for a row
+/// that is several things at once (a DM row is both a user and a channel). When more than one
+/// target has actions, each group is headed by what it acts on, so equal labels stay distinct.
+/// Absent when no enabled plugin offers an action for any of them.
+pub(crate) fn context_menu_targets(ui: &mut egui::Ui, targets: &[extensions::MenuTarget]) {
+	let offered: Vec<_> = targets
+		.iter()
+		.filter(|target| has_context_actions(ui.ctx(), target.surface()))
+		.collect();
+	if offered.is_empty() {
+		return;
+	}
+	ui.menu_button(
+		crate::i18n::translate("timeline-message-actions-extensions"),
+		|ui| {
+			for (index, target) in offered.iter().enumerate() {
+				if offered.len() > 1 {
+					if index > 0 {
+						ui.separator();
+					}
+					let heading = match target.surface() {
+						Surface::User => "extensions-ui-menu-group-user",
+						_ => "extensions-ui-menu-group-conversation",
+					};
+					ui.label(
+						egui::RichText::new(crate::i18n::translate(heading))
+							.small()
+							.color(crate::design::palette(ui).muted),
+					);
+				}
+				context_menu_entries(ui, target);
+			}
+		},
+	);
+	ui.separator();
+}
+
+fn context_actions(ctx: &egui::Context) -> Arc<Vec<(Surface, MenuAction)>> {
+	ctx.data(|data| {
+		data.get_temp::<Arc<Vec<(Surface, MenuAction)>>>(egui::Id::unique(CONTEXT_ACTIONS))
+	})
+	.unwrap_or_default()
+}
+
+/// Whether any enabled plugin offers an action in menus of this kind.
+pub(crate) fn has_context_actions(ctx: &egui::Context, surface: Surface) -> bool {
+	context_actions(ctx).iter().any(|(s, _)| *s == surface)
+}
+
+/// One button per enabled plugin action for `target`, for menus that hold nothing else.
+pub(crate) fn context_menu_entries(ui: &mut egui::Ui, target: &extensions::MenuTarget) {
+	let surface = target.surface();
+	let session = ui
+		.ctx()
+		.data(|data| data.get_temp::<ExtensionContext>(egui::Id::unique(CONTEXT_SESSION)));
+	let Some(session) = session else {
+		return;
+	};
+	for (_, action) in context_actions(ui.ctx())
+		.iter()
+		.filter(|(s, _)| *s == surface)
+	{
+		if ui.button(&action.label).clicked() {
+			ui.ctx().data_mut(|data| {
+				data.insert_temp::<Option<MenuChoice>>(
+					egui::Id::unique(CONTEXT_CHOICE),
+					Some((action.clone(), target.clone(), session.clone())),
+				);
+			});
+			ui.ctx().request_repaint();
+			ui.close();
+		}
+	}
+}
+
+/// The message a menu action was chosen on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MessageTarget {
+	pub channel: Id,
+	pub message: Id,
+	pub author: Id,
+}
+
 #[derive(Clone)]
 pub(crate) struct MenuAction {
 	pub plugin: String,
@@ -138,9 +236,21 @@ struct ResultPanel {
 	values: BTreeMap<String, String>,
 }
 
+fn result_invocation(result: &ResultPanel, action: String) -> Invocation {
+	let mut invocation = result.invocation.clone();
+	invocation.action = action;
+	invocation.composer = None;
+	invocation.selected_message = None;
+	invocation.selected_message_ref = None;
+	invocation.menu_target = None;
+	// A follow-up button in the result window is its own click, never the row's double.
+	invocation.double_clicked = false;
+	invocation.values = result.values.clone();
+	invocation
+}
+
 /// Card chrome under the 16:9 preview: badges, title, blurb and the action row.
 const CARD_BODY: f32 = 196.0;
-const THEME_CARD_BODY: f32 = 108.0;
 const CARD_RADIUS: u8 = 12;
 const FOOTER_HEIGHT: f32 = 34.0;
 
@@ -164,8 +274,11 @@ pub struct ExtensionUi {
 	pub requests: Vec<ExtensionRequest>,
 	consent: Option<Consent>,
 	result: Option<ResultPanel>,
+	details: Option<String>,
 	error: Option<String>,
 	message_actions: Arc<Vec<MenuAction>>,
+	/// User, channel, server and role menu entries, published to menus each frame.
+	context_actions: Arc<Vec<(Surface, MenuAction)>>,
 	themes: bool,
 	query: String,
 	previews: BTreeMap<String, PreviewImage>,
@@ -226,10 +339,10 @@ impl ExtensionUi {
 	}
 	pub fn receive_theme_image(&mut self, bytes: Vec<u8>, image: Arc<egui::ColorImage>) {
 		if bytes.len() > extensions::MAX_BACKGROUND_BYTES
-			|| image.size.contains(&0)
-			|| image.size.into_iter().any(|side| side > 4096)
-			|| image.pixels.len() > 4_000_000
-			|| image.pixels.len() != image.size[0] * image.size[1]
+			|| image.resolution().contains(&0)
+			|| image.resolution().into_iter().any(|side| side > 4096)
+			|| image.pixels().len() > 4_000_000
+			|| image.pixels().len() != image.resolution()[0] * image.resolution()[1]
 		{
 			return;
 		}
@@ -251,10 +364,10 @@ impl ExtensionUi {
 	}
 	pub fn receive_theme_cover(&mut self, bytes: Vec<u8>, image: Arc<egui::ColorImage>) {
 		if bytes.len() > extensions::MAX_BACKGROUND_BYTES
-			|| image.size.contains(&0)
-			|| image.size[0] > 640
-			|| image.size[1] > 360
-			|| image.pixels.len() != image.size[0] * image.size[1]
+			|| image.resolution().contains(&0)
+			|| image.resolution()[0] > 640
+			|| image.resolution()[1] > 360
+			|| image.pixels().len() != image.resolution()[0] * image.resolution()[1]
 		{
 			return;
 		}
@@ -469,6 +582,8 @@ impl ExtensionUi {
 			self.theme_editor = Some(editor);
 		}
 	}
+	/// Replaces the gallery entries, dropping consent and previews they invalidated, and rebuilds
+	/// the plugin actions offered in message and context menus.
 	pub fn set_entries(&mut self, entries: Vec<ExtensionEntry>) {
 		if self.consent.as_ref().is_some_and(|consent| {
 			consent.entry.reviewed
@@ -482,6 +597,13 @@ impl ExtensionUi {
 				})
 		}) {
 			self.consent = None;
+		}
+		if self.details.as_ref().is_some_and(|id| {
+			!entries.iter().any(|entry| {
+				&entry.manifest.id == id && entry.manifest.kind == ExtensionKind::Plugin
+			})
+		}) {
+			self.details = None;
 		}
 		self.previews.retain(|id, _| {
 			let old = self.entries.iter().find(|entry| &entry.manifest.id == id);
@@ -510,6 +632,66 @@ impl ExtensionUi {
 				})
 				.collect(),
 		);
+		self.context_actions = Arc::new(
+			self.entries
+				.iter()
+				.filter(|entry| entry.enabled)
+				.flat_map(|entry| {
+					entry
+						.manifest
+						.actions
+						.iter()
+						.filter(|action| action.surface.is_context_menu())
+						.map(|action| {
+							(
+								action.surface,
+								MenuAction {
+									plugin: entry.manifest.id.clone(),
+									action: action.id.clone(),
+									label: format!("{} · {}", entry.manifest.name, action.label),
+								},
+							)
+						})
+				})
+				.collect(),
+		);
+	}
+	/// Publish this frame's context-menu entries and dispatch one chosen last frame, unless
+	/// the account or connection it was chosen in has changed since.
+	pub(crate) fn context_menus(&mut self, ctx: &egui::Context, state: &State) {
+		let chosen = ctx.data_mut(|data| {
+			let chosen = data
+				.get_temp::<Option<MenuChoice>>(egui::Id::unique(CONTEXT_CHOICE))
+				.flatten();
+			data.remove::<Option<MenuChoice>>(egui::Id::unique(CONTEXT_CHOICE));
+			data.insert_temp(
+				egui::Id::unique(CONTEXT_ACTIONS),
+				self.context_actions.clone(),
+			);
+			data.insert_temp(
+				egui::Id::unique(CONTEXT_SESSION),
+				ExtensionContext::panel(state),
+			);
+			chosen
+		});
+		if let Some((action, target, context)) = chosen {
+			if !context.is_current(state) {
+				self.status = "Menu action discarded because the account changed.".into();
+				return;
+			}
+			self.queue(
+				ctx,
+				ExtensionRequest::Invoke {
+					id: action.plugin,
+					invocation: Invocation {
+						action: action.action,
+						menu_target: Some(Box::new(target)),
+						..Default::default()
+					},
+					context,
+				},
+			);
+		}
 	}
 	/// Select the catalog tab in an offline native fixture.
 	#[cfg(any(test, feature = "demo"))]
@@ -521,6 +703,7 @@ impl ExtensionUi {
 			self.themes = themes;
 			self.query.clear();
 			self.enlarged = None;
+			self.details = None;
 		}
 	}
 	pub fn receive_preview(&mut self, id: String, image: Option<egui::ColorImage>) {
@@ -530,11 +713,11 @@ impl ExtensionUi {
 		if let Some(preview) = self.previews.get_mut(&id) {
 			preview.loading = false;
 			preview.image = image.filter(|image| {
-				image.size[0] > 0
-					&& image.size[1] > 0
-					&& image.size[0] <= 640
-					&& image.size[1] <= 360
-					&& image.pixels.len() == image.size[0] * image.size[1]
+				image.resolution()[0] > 0
+					&& image.resolution()[1] > 0
+					&& image.resolution()[0] <= 640
+					&& image.resolution()[1] <= 360
+					&& image.pixels().len() == image.resolution()[0] * image.resolution()[1]
 			});
 		}
 	}
@@ -668,7 +851,7 @@ impl ExtensionUi {
 			if let Some(texture) = &preview.texture {
 				ui.painter().rect_filled(rect, radius, colors.base);
 				if entry.cover_image.is_some() {
-					let source = texture.size_vec2();
+					let source = texture.resolution_vec2();
 					let source_ratio = source.x / source.y;
 					let target_ratio = rect.width() / rect.height();
 					let uv = if source_ratio > target_ratio {
@@ -689,9 +872,9 @@ impl ExtensionUi {
 						.corner_radius(radius)
 						.paint_at(ui, rect);
 				} else {
-					let fit = texture.size_vec2()
-						* (rect.width() / texture.size_vec2().x)
-							.min(rect.height() / texture.size_vec2().y);
+					let fit = texture.resolution_vec2()
+						* (rect.width() / texture.resolution_vec2().x)
+							.min(rect.height() / texture.resolution_vec2().y);
 					egui::Image::new(texture)
 						.corner_radius(radius)
 						.paint_at(ui, egui::Rect::from_center_size(rect.center(), fit));
@@ -723,6 +906,12 @@ impl ExtensionUi {
 				return;
 			}
 		}
+		if self.previews.get(id).is_some_and(|preview| preview.loading) {
+			// The artwork is on its way; a flat placeholder holds its area.
+			ui.painter()
+				.rect_filled(rect, radius, crate::skeleton::fill(ui));
+			return;
+		}
 		ui.painter().rect_filled(rect, radius, colors.sidebar);
 		let inset = rect.shrink(18.0);
 		let icon = egui::Rect::from_center_size(
@@ -739,9 +928,7 @@ impl ExtensionUi {
 		ui.painter().text(
 			inset.center() + egui::vec2(0.0, 23.0),
 			egui::Align2::CENTER_CENTER,
-			if self.previews.get(id).is_some_and(|preview| preview.loading) {
-				"Loading preview..."
-			} else if entry.preview.is_some() && !self.previews.contains_key(id) {
+			if entry.preview.is_some() && !self.previews.contains_key(id) {
 				"Preview not loaded"
 			} else {
 				"Preview unavailable"
@@ -778,7 +965,7 @@ impl ExtensionUi {
 				.min((available.y * 16.0 / 9.0).max(1.0));
 			egui::vec2(width, width * 9.0 / 16.0)
 		} else if let Some(texture) = texture {
-			let source = texture.size_vec2().max(egui::vec2(1.0, 1.0));
+			let source = texture.resolution_vec2().max(egui::vec2(1.0, 1.0));
 			let bounds = available.max(egui::vec2(1.0, 1.0));
 			source * (bounds.x / source.x).min(bounds.y / source.y)
 		} else {
@@ -836,8 +1023,19 @@ impl ExtensionUi {
 			self.enlarged = None;
 		}
 	}
+	pub fn open_details(&mut self, id: &str) {
+		if self
+			.entries
+			.iter()
+			.any(|entry| entry.manifest.id == id && entry.manifest.kind == ExtensionKind::Plugin)
+		{
+			self.enlarged = None;
+			self.details = Some(id.into());
+		}
+	}
 	pub fn offer_import(&mut self, entry: ExtensionEntry) {
 		self.enlarged = None;
+		self.details = None;
 		self.consent = Some(Consent {
 			entry,
 			grants: vec![],
@@ -861,6 +1059,7 @@ impl ExtensionUi {
 		self.gallery_preview = None;
 		self.error = None;
 		self.result = None;
+		self.details = None;
 		self.consent = None;
 		self.requests.clear();
 		self.previews.clear();
@@ -870,8 +1069,72 @@ impl ExtensionUi {
 		if self.result.as_ref().is_some_and(|result| result.id == id) {
 			self.result = None;
 		}
+		if self.details.as_deref() == Some(id) {
+			self.details = None;
+		}
 		self.requests.retain(
 			|request| !matches!(request, ExtensionRequest::Invoke { id: plugin, .. } if plugin == id),
+		);
+	}
+	fn invoke_panel(&mut self, ctx: &egui::Context, state: &State, id: String, action: String) {
+		if !self.panel_action_declared(&id, &action) {
+			return;
+		}
+		self.details = None;
+		self.queue(
+			ctx,
+			ExtensionRequest::Invoke {
+				id,
+				invocation: Invocation {
+					action,
+					..Default::default()
+				},
+				context: ExtensionContext::panel(state),
+			},
+		);
+	}
+
+	/// Whether `id` is an enabled plugin declaring `action` as a panel action.
+	pub(crate) fn panel_action_declared(&self, id: &str, action: &str) -> bool {
+		self.entries.iter().any(|entry| {
+			entry.manifest.id == id
+				&& entry.manifest.kind == ExtensionKind::Plugin
+				&& entry.enabled
+				&& !entry.cleanup_pending
+				&& entry
+					.manifest
+					.actions
+					.iter()
+					.any(|declared| declared.id == action && declared.surface == Surface::Panel)
+		})
+	}
+
+	/// Routes an interface-row click exactly like a panel button: the owning plugin's declared
+	/// `interface_click` panel action runs with the row's id in `values` and `double_clicked`
+	/// set for double clicks. Rows of a plugin without the declaration are inert.
+	pub(crate) fn invoke_interface_row(
+		&mut self,
+		ctx: &egui::Context,
+		state: &State,
+		id: &str,
+		row: &str,
+		double_clicked: bool,
+	) {
+		if !self.panel_action_declared(id, extensions::INTERFACE_CLICK_ACTION) {
+			return;
+		}
+		self.queue(
+			ctx,
+			ExtensionRequest::Invoke {
+				id: id.into(),
+				invocation: Invocation {
+					action: extensions::INTERFACE_CLICK_ACTION.into(),
+					double_clicked,
+					values: [("id".into(), row.into())].into(),
+					..Default::default()
+				},
+				context: ExtensionContext::panel(state),
+			},
 		);
 	}
 	pub fn present_output(
@@ -933,9 +1196,13 @@ impl ExtensionUi {
 		&mut self,
 		action: MenuAction,
 		text: String,
+		target: MessageTarget,
 		state: &State,
 		ctx: &egui::Context,
 	) {
+		let guild = state
+			.channel(target.channel)
+			.and_then(|channel| channel.guild);
 		self.queue(
 			ctx,
 			ExtensionRequest::Invoke {
@@ -943,6 +1210,12 @@ impl ExtensionUi {
 				invocation: Invocation {
 					action: action.action,
 					selected_message: Some(text),
+					selected_message_ref: Some(Box::new(extensions::SelectedMessageRef {
+						channel_id: target.channel.to_string(),
+						message_id: target.message.to_string(),
+						author_id: target.author.to_string(),
+						guild_id: guild.map(|guild| guild.to_string()),
+					})),
 					..Default::default()
 				},
 				context: ExtensionContext::capture(state, false),
@@ -1270,7 +1543,7 @@ impl ExtensionUi {
 		let card = (width - 2.0).max(1.0);
 		let body = (card - 28.0).max(1.0);
 		let body_height = if self.themes {
-			THEME_CARD_BODY
+			theme_card_body(ui)
 		} else {
 			CARD_BODY
 		};
@@ -1284,9 +1557,22 @@ impl ExtensionUi {
 			sw: 0,
 			se: 0,
 		};
+		// A refresh with nothing listed yet shows cards, not the empty catalog.
+		let placeholder = entries.is_empty() && self.catalog_refreshing && query.is_empty();
+		let themes = self.themes;
 		let mut visible = Vec::new();
 		ui.vertical(|ui| {
 			ui.spacing_mut().item_spacing.y = gap;
+			if placeholder {
+				let rows = crate::skeleton::visible_count(ui, row_height + gap, 4);
+				catalog_placeholder(
+					ui,
+					themes,
+					(columns, rows),
+					egui::vec2(width, row_height),
+					gap,
+				);
+			}
 			for row in entries.chunks(columns) {
 				let row_rect = egui::Rect::from_min_size(
 					ui.cursor().min,
@@ -1343,7 +1629,6 @@ impl ExtensionUi {
 														&entry,
 														&mut enable,
 														&mut disable,
-														&mut invoke,
 													);
 												});
 										});
@@ -1372,7 +1657,7 @@ impl ExtensionUi {
 			// One settling frame lets a newly visible card replace a previously visible thumbnail.
 			ui.ctx().request_repaint();
 		}
-		if entries.is_empty() {
+		if entries.is_empty() && !placeholder {
 			egui::Frame::new()
 				.fill(colors.raised)
 				.corner_radius(CARD_RADIUS)
@@ -1426,6 +1711,7 @@ impl ExtensionUi {
 				});
 		}
 		self.preview_modal(ui.ctx());
+		self.details_modal(ui.ctx(), &mut enable, &mut disable, &mut invoke);
 		if let Some(entry) = enable {
 			self.offer_import(entry);
 		}
@@ -1434,19 +1720,215 @@ impl ExtensionUi {
 			self.queue(ui.ctx(), ExtensionRequest::Disable { id });
 		}
 		if let Some((id, action)) = invoke {
-			self.queue(
-				ui.ctx(),
-				ExtensionRequest::Invoke {
-					id,
-					invocation: Invocation {
-						action,
-						..Default::default()
-					},
-					context: ExtensionContext::panel(state),
-				},
-			);
+			self.invoke_panel(ui.ctx(), state, id, action);
 		}
 		self.consent_modal(ui.ctx(), &colors);
+	}
+	fn details_modal(
+		&mut self,
+		ctx: &egui::Context,
+		enable: &mut Option<ExtensionEntry>,
+		disable: &mut Option<String>,
+		invoke: &mut Option<(String, String)>,
+	) {
+		let Some(id) = self.details.clone() else {
+			return;
+		};
+		let Some(entry) = self
+			.entries
+			.iter()
+			.find(|entry| entry.manifest.id == id && entry.manifest.kind == ExtensionKind::Plugin)
+			.cloned()
+		else {
+			self.details = None;
+			return;
+		};
+		let colors = design::palette_for(ctx);
+		let panel_actions: Vec<_> = entry
+			.manifest
+			.actions
+			.iter()
+			.filter(|action| action.surface == Surface::Panel)
+			.cloned()
+			.collect();
+		let usable = entry.enabled && !entry.cleanup_pending && !self.busy;
+		let mut close = false;
+		let response = crate::dialog::Dialog::new("extension-details", &entry.manifest.name)
+			.subtitle(crate::i18n::translate(
+				"extensions-ui-details-modal-package-information-and-native-tools",
+			))
+			.width(560.0)
+			.show(ctx, |d| {
+				d.scroll(220.0, |ui| {
+					ui.spacing_mut().item_spacing.y = 10.0;
+					ui.add(
+						egui::Label::new(if entry.description.is_empty() {
+							crate::i18n::translate("extensions-ui-details-modal-no-description")
+						} else {
+							entry.description.clone()
+						})
+						.wrap(),
+					);
+					ui.horizontal_wrapped(|ui| {
+						ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+						if entry.reviewed {
+							badge(
+								ui,
+								&crate::i18n::translate("extensions-ui-consent-modal-reviewed"),
+								colors.positive,
+								design::mix(colors.raised, colors.positive, 0.16),
+							);
+						} else {
+							badge(
+								ui,
+								&crate::i18n::translate("extensions-ui-consent-modal-unreviewed"),
+								colors.warning,
+								design::mix(colors.raised, colors.warning, 0.16),
+							);
+						}
+						if entry.cleanup_pending {
+							badge(
+								ui,
+								&crate::i18n::translate("extensions-ui-card-body-cleanup-pending"),
+								colors.warning,
+								design::mix(colors.raised, colors.warning, 0.16),
+							);
+						} else if entry.enabled {
+							badge(
+								ui,
+								&crate::i18n::translate("extensions-ui-card-body-enabled"),
+								colors.positive,
+								design::mix(colors.raised, colors.positive, 0.16),
+							);
+						}
+						if entry.update_available {
+							badge(
+								ui,
+								&crate::i18n::translate("extensions-ui-card-body-update"),
+								colors.accent,
+								design::mix(colors.raised, colors.accent, 0.2),
+							);
+						}
+					});
+					for (label, value) in [
+						(
+							"extensions-ui-details-modal-author",
+							entry.manifest.author.as_str(),
+						),
+						(
+							"extensions-ui-details-modal-version",
+							entry.manifest.version.as_str(),
+						),
+						(
+							"extensions-ui-details-modal-license",
+							entry.manifest.license.as_str(),
+						),
+						("extensions-ui-details-modal-plugin-id", id.as_str()),
+					] {
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(format!(
+									"{}: {value}",
+									crate::i18n::translate(label)
+								))
+								.size(12.5)
+								.color(colors.text),
+							)
+							.wrap(),
+						);
+					}
+					if !entry.manifest.source.is_empty() {
+						ui.hyperlink_to(
+							crate::i18n::translate("extensions-ui-consent-modal-view-source"),
+							&entry.manifest.source,
+						);
+					}
+					ui.separator();
+					ui.label(design::eyebrow(
+						ui,
+						crate::i18n::translate("extensions-ui-details-modal-capabilities"),
+						colors.muted,
+					));
+					if entry.manifest.capabilities.is_empty() {
+						crate::dialog::hint(ui, "extensions-ui-details-modal-no-capabilities");
+					} else {
+						for capability in &entry.manifest.capabilities {
+							ui.add(egui::Label::new(capability_label(*capability)).wrap());
+						}
+					}
+					ui.separator();
+					ui.label(design::eyebrow(
+						ui,
+						crate::i18n::translate("extensions-ui-details-modal-settings-and-tools"),
+						colors.muted,
+					));
+					if panel_actions.is_empty() {
+						crate::dialog::hint(ui, "extensions-ui-details-modal-no-panel-actions");
+					} else {
+						if !entry.enabled {
+							crate::dialog::hint(
+								ui,
+								"extensions-ui-details-modal-enable-to-use-tools",
+							);
+						}
+						ui.horizontal_wrapped(|ui| {
+							ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+							for action in &panel_actions {
+								if ui
+									.add_enabled(usable, egui::Button::new(&action.label))
+									.clicked()
+								{
+									*invoke = Some((id.clone(), action.id.clone()));
+								}
+							}
+						});
+					}
+				});
+				d.footer(|ui| {
+					close |= crate::dialog::action(
+						ui,
+						"extensions-ui-show-result-close",
+						crate::dialog::Action::Neutral,
+					)
+					.clicked();
+					if entry.cleanup_pending {
+						if crate::dialog::action(
+							ui,
+							"extensions-ui-details-modal-retry-cleanup",
+							crate::dialog::Action::Danger,
+						)
+						.clicked()
+						{
+							*disable = Some(id.clone());
+						}
+					} else if entry.enabled {
+						if crate::dialog::action(
+							ui,
+							"extensions-ui-details-modal-disable",
+							crate::dialog::Action::Danger,
+						)
+						.clicked()
+						{
+							*disable = Some(id.clone());
+						}
+					} else if ui
+						.add_enabled_ui(!self.busy, |ui| {
+							crate::dialog::action(
+								ui,
+								"extensions-ui-details-modal-review-enable",
+								crate::dialog::Action::Primary,
+							)
+						})
+						.inner
+						.clicked()
+					{
+						*enable = Some(entry.clone());
+					}
+				});
+			});
+		if close || response.close || enable.is_some() || disable.is_some() || invoke.is_some() {
+			self.details = None;
+		}
 	}
 	fn card_body(
 		&mut self,
@@ -1455,7 +1937,6 @@ impl ExtensionUi {
 		entry: &ExtensionEntry,
 		enable: &mut Option<ExtensionEntry>,
 		disable: &mut Option<String>,
-		invoke: &mut Option<(String, String)>,
 	) {
 		let active = self.active_theme.as_deref() == Some(entry.manifest.id.as_str());
 		let mut update_requested = false;
@@ -1621,11 +2102,13 @@ impl ExtensionUi {
 			});
 		}
 		let body_height = if self.themes {
-			THEME_CARD_BODY
+			theme_card_body(ui)
 		} else {
 			CARD_BODY
 		};
-		let footer = ui.min_rect().top() + body_height - 24.0 - FOOTER_HEIGHT;
+		// The footer row is at least a control tall.
+		let footer = ui.min_rect().top() + body_height
+			- 24.0 - FOOTER_HEIGHT.max(ui.spacing().interact_size.y);
 		ui.add_space((footer - ui.cursor().top()).max(0.0));
 		let neutral = design::mix(colors.raised, colors.text, 0.1);
 		let outline = egui::Stroke::new(1.0, colors.border);
@@ -1652,7 +2135,8 @@ impl ExtensionUi {
 			if !entry.enabled {
 				// Catalog themes can still be opened as a copy in the editor before installing.
 				let customizable = self.themes && entry.theme_preview.is_some();
-				let width = if customizable {
+				let split = customizable || !self.themes;
+				let width = if split {
 					((ui.available_width() - 8.0) / 2.0).max(1.0)
 				} else {
 					ui.available_width().max(1.0)
@@ -1684,6 +2168,19 @@ impl ExtensionUi {
 					.clicked()
 				{
 					*enable = Some(entry.clone());
+				}
+				if !self.themes
+					&& card_button(
+						ui,
+						"extensions-ui-card-body-details",
+						egui::vec2(width, FOOTER_HEIGHT),
+						neutral,
+						outline,
+						colors.text_strong,
+					)
+					.clicked()
+				{
+					self.open_details(&entry.manifest.id);
 				}
 				if customizable
 					&& ui
@@ -1781,14 +2278,7 @@ impl ExtensionUi {
 				}
 				return;
 			}
-			let panel_actions: Vec<_> = entry
-				.manifest
-				.actions
-				.iter()
-				.filter(|action| action.surface == Surface::Panel)
-				.collect();
-			let count =
-				1 + usize::from(entry.update_available) + usize::from(!panel_actions.is_empty());
+			let count = 2 + usize::from(entry.update_available);
 			let each = ((ui.available_width() - 8.0 * (count - 1) as f32) / count as f32).max(1.0);
 			if entry.update_available
 				&& ui
@@ -1815,29 +2305,17 @@ impl ExtensionUi {
 				}
 				*enable = Some(update);
 			}
-			if !panel_actions.is_empty() {
-				ui.scope(|ui| {
-					let visuals = ui.visuals_mut();
-					visuals.widgets.inactive.weak_bg_fill = neutral;
-					visuals.widgets.hovered.weak_bg_fill = neutral.linear_multiply(1.12);
-					visuals.widgets.active.weak_bg_fill = neutral.gamma_multiply(0.85);
-					visuals.widgets.open.weak_bg_fill = neutral.linear_multiply(1.12);
-					ui.spacing_mut().button_padding.x = (each / 2.0 - 30.0).max(6.0);
-					ui.menu_button(
-						crate::i18n::translate("extensions-ui-card-body-open-tool"),
-						|ui| {
-							for action in &panel_actions {
-								if ui
-									.add_enabled(!self.busy, egui::Button::new(&action.label))
-									.clicked()
-								{
-									*invoke = Some((entry.manifest.id.clone(), action.id.clone()));
-									ui.close();
-								}
-							}
-						},
-					);
-				});
+			if card_button(
+				ui,
+				"extensions-ui-card-body-details",
+				egui::vec2(each, FOOTER_HEIGHT),
+				neutral,
+				outline,
+				colors.text_strong,
+			)
+			.clicked()
+			{
+				self.open_details(&entry.manifest.id);
 			}
 			if card_button(
 				ui,
@@ -2161,6 +2639,8 @@ impl ExtensionUi {
 			self.queue(ctx, ExtensionRequest::Disable { id });
 		}
 	}
+	/// Shows the result window of the last foreground plugin action: its panel, proposed draft
+	/// replacement and host effects, each applied only after the user confirms.
 	pub(crate) fn show_result(
 		&mut self,
 		ctx: &egui::Context,
@@ -2342,16 +2822,11 @@ impl ExtensionUi {
 				});
 			});
 		if let Some(action) = action {
-			let mut invocation = result.invocation.clone();
-			invocation.action = action;
-			invocation.composer = None;
-			invocation.selected_message = None;
-			invocation.values = result.values.clone();
 			self.queue(
 				ctx,
 				ExtensionRequest::Invoke {
 					id: result.id.clone(),
-					invocation,
+					invocation: result_invocation(&result, action),
 					context: result.context.clone(),
 				},
 			);
@@ -2364,6 +2839,7 @@ impl ExtensionUi {
 		confirmed
 	}
 }
+/// Approximate heap and inline bytes a queued request holds, for the queue's memory budget.
 fn request_bytes(request: &ExtensionRequest) -> usize {
 	std::mem::size_of_val(request)
 		+ match request {
@@ -2378,7 +2854,7 @@ fn request_bytes(request: &ExtensionRequest) -> usize {
 			}
 			ExtensionRequest::PreviewTheme { theme, image } => {
 				usize::from(theme.is_some()) * 16384
-					+ image.as_ref().map_or(0, |image| image.pixels.len() * 4)
+					+ image.as_ref().map_or(0, |image| image.pixels().len() * 4)
 			}
 			ExtensionRequest::RefreshCatalog | ExtensionRequest::Import => 0,
 			ExtensionRequest::SelectTheme { id } => id.as_ref().map_or(0, String::len),
@@ -2412,10 +2888,18 @@ fn request_bytes(request: &ExtensionRequest) -> usize {
 				.flatten()
 				.map(String::len)
 				.sum::<usize>() + invocation
-					.values
-					.iter()
-					.map(|(key, value)| key.len() + value.len())
-					.sum::<usize>()
+					.selected_message_ref
+					.as_ref()
+					.map_or(0, |reference| reference.bytes())
+					+ invocation
+						.menu_target
+						.as_ref()
+						.map_or(0, |target| target.bytes())
+					+ invocation
+						.values
+						.iter()
+						.map(|(key, value)| key.len() + value.len())
+						.sum::<usize>()
 			}
 			ExtensionRequest::ActionResult {
 				id,
@@ -2583,6 +3067,101 @@ fn draw_native_preview(
 	panel(0.89, 0.88, 0.05, 0.05, colors.accent);
 }
 
+/// Body height of a theme card: its name and creator rows are each a control tall, above the
+/// footer button and 12px padding top and bottom.
+fn theme_card_body(ui: &egui::Ui) -> f32 {
+	let control = ui.spacing().interact_size.y;
+	2.0 * control + 8.0 + FOOTER_HEIGHT.max(control) + 24.0
+}
+
+/// Placeholder catalog cards on the grid of [`ExtensionUi::settings`], each `cell` in size:
+/// its preview area, the body text of a plugin or theme card and the footer button.
+fn catalog_placeholder(
+	ui: &mut egui::Ui,
+	themes: bool,
+	(columns, rows): (usize, usize),
+	cell: egui::Vec2,
+	gap: f32,
+) {
+	let size = egui::vec2(ui.available_width(), rows as f32 * (cell.y + gap) - gap);
+	let control = ui.spacing().interact_size.y;
+	crate::skeleton::custom(
+		ui,
+		&crate::i18n::translate("extensions-ui-toolbar-checking-for-packages-and-updates"),
+		size,
+		|painter, rect, fill| {
+			for index in 0..columns * rows {
+				let (row, column) = (index / columns, index % columns);
+				let frame = egui::Rect::from_min_size(
+					rect.min
+						+ egui::vec2(column as f32 * (cell.x + gap), row as f32 * (cell.y + gap)),
+					cell,
+				);
+				crate::skeleton::outline(painter, fill, frame, f32::from(CARD_RADIUS));
+				// Inside the 1px stroke: the 16:9 preview, then the body's 14px side padding.
+				let card = frame.shrink(1.0);
+				let preview = egui::Rect::from_min_size(
+					card.min,
+					egui::vec2(card.width(), card.width() * 9.0 / 16.0),
+				);
+				painter.rect_filled(
+					preview,
+					egui::CornerRadius {
+						nw: CARD_RADIUS,
+						ne: CARD_RADIUS,
+						sw: 0,
+						se: 0,
+					},
+					fill,
+				);
+				let left = card.left() + 14.0;
+				let body = card.width() - 28.0;
+				let factor = crate::skeleton::width_factor(index);
+				// Offset below the preview, height and width share of each line `card_body`
+				// draws below its 12px top padding. Themes centre name and creator in a
+				// control-tall row each; plugins centre their kind eyebrow in one, then stack
+				// name, creator and description.
+				let centred = |row: f32, height: f32| 12.0 + row + (control - height) * 0.5;
+				let text = 12.0 + control + 6.0;
+				let footer = FOOTER_HEIGHT.max(control);
+				let lines: &[(f32, f32, f32)] = if themes {
+					&[
+						(centred(0.0, 14.0), 14.0, 0.6 * factor),
+						(centred(control + 6.0, 10.0), 10.0, 0.35),
+					]
+				} else {
+					&[
+						(centred(0.0, 10.0), 10.0, 0.12),
+						(text + 4.0, 14.0, 0.6 * factor),
+						(text + 29.0, 10.0, 0.35),
+						(text + 45.0, 10.0, 0.9 * factor),
+					]
+				};
+				for &(top, height, share) in lines {
+					crate::skeleton::bar(
+						painter,
+						fill,
+						egui::pos2(left, preview.bottom() + top),
+						egui::vec2(body * share, height),
+					);
+				}
+				crate::skeleton::block(
+					painter,
+					fill,
+					egui::Rect::from_min_size(
+						egui::pos2(
+							left,
+							card.bottom() - 12.0 - footer + (footer - FOOTER_HEIGHT) * 0.5,
+						),
+						egui::vec2(body, FOOTER_HEIGHT),
+					),
+					8.0,
+				);
+			}
+		},
+	);
+}
+
 /// Card action button: fixed size, hover feedback and the shared button typography.
 fn card_button(
 	ui: &mut egui::Ui,
@@ -2633,7 +3212,10 @@ fn paint_button(
 	painter.rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
 	let galley = painter.layout_no_wrap(
 		label,
-		egui::FontId::new(13.5, design::medium_family(ui.ctx())),
+		egui::FontId::new(
+			13.5,
+			design::ink_family(ui, design::Weight::Medium, text, fill),
+		),
 		text,
 	);
 	painter.galley(rect.center() - galley.size() / 2.0, galley, text);
@@ -2709,7 +3291,10 @@ fn quiet_action(
 fn badge(ui: &mut egui::Ui, text: &str, foreground: egui::Color32, background: egui::Color32) {
 	let galley = ui.painter().layout_no_wrap(
 		text.to_owned(),
-		egui::FontId::proportional(11.0),
+		egui::FontId::new(
+			11.0,
+			design::ink_family(ui, design::Weight::Regular, foreground, background),
+		),
 		foreground,
 	);
 	let (rect, _) =
@@ -2719,6 +3304,7 @@ fn badge(ui: &mut egui::Ui, text: &str, foreground: egui::Color32, background: e
 		.galley(rect.center() - galley.size() / 2.0, galley, foreground);
 }
 
+/// User-facing description of what granting a capability allows.
 fn capability_label(capability: Capability) -> &'static str {
 	match capability {
 		Capability::ApiProxy => {
@@ -2729,6 +3315,13 @@ fn capability_label(capability: Capability) -> &'static str {
 		Capability::Appearance => "Customize app colors, typography and control styling",
 		Capability::MessageEvents => "Read live message events and text in the active conversation",
 		Capability::SelectedMessage => "Read the message I choose for an action",
+		Capability::ContextMenus => "Add actions to user, channel, server and role menus",
+		Capability::InterfaceTweaks => "Change how parts of the interface look or behave",
+		Capability::InterfaceUi => "Replace the main panes with the plugin's own list of rows",
+		Capability::StartScreen => {
+			"Replace the start screen's logo and text with the plugin's images and text, on this device before sign-in"
+		}
+		Capability::LocalMessages => "Show a private message preview in the current conversation",
 		Capability::Composer => "Read my draft and propose text changes",
 		Capability::Storage => "Store up to 1 MiB of local data for this account",
 		Capability::AppContext => "Read my account and current conversation details",
@@ -2757,7 +3350,9 @@ fn capability_label(capability: Capability) -> &'static str {
 		Capability::Timeline => "Read loaded messages in the active conversation",
 		Capability::Members => "Read loaded members of the active conversation",
 		Capability::Presence => "Read loaded user presence status",
-		Capability::VoiceState => "Read current call state and participant identifiers",
+		Capability::VoiceState => {
+			"Read call state and the people in voice channels I can see, with names, mute, deafen and speaking"
+		}
 		Capability::ReadState => "Read unread and mention counts in the active conversation",
 		Capability::LocalSettings => "Read local reading settings and propose changes for approval",
 		Capability::NotificationSettings => {
@@ -2813,6 +3408,9 @@ fn capability_label(capability: Capability) -> &'static str {
 		Capability::AppEvents => "Receive app lifecycle and navigation events while enabled",
 		Capability::DeletedMessages => {
 			"Keep loaded deleted messages in session memory while enabled"
+		}
+		Capability::ExternalNavigation => {
+			"Propose opening an external HTTPS link in the browser for approval"
 		}
 	}
 }
@@ -2877,7 +3475,7 @@ pub(crate) fn render_elements(
 			} => {
 				let selected = values.entry(id.clone()).or_insert_with(|| value.clone());
 				let label = ui.label(label);
-				egui::ComboBox::from_id_salt(id)
+				crate::design::Select::from_id_salt(id)
 					.selected_text(selected.as_str())
 					.show_ui(ui, |ui| {
 						for option in options {
@@ -2997,6 +3595,48 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn stale_result_is_rejected_before_it_replaces_the_current_panel() {
+		let mut state = test_support::demo_state();
+		let context = ExtensionContext::panel(&state);
+		let invocation = Invocation {
+			action: "open".into(),
+			..Default::default()
+		};
+		let mut shop = ExtensionUi::default();
+		shop.present_output(
+			"synthetic.words".into(),
+			invocation.clone(),
+			context.clone(),
+			Output {
+				panel: vec![Element::Heading {
+					text: "Current settings".into(),
+				}],
+				..Default::default()
+			},
+			&state,
+		);
+		state.generation += 1;
+		shop.present_output(
+			"synthetic.words".into(),
+			invocation,
+			context,
+			Output {
+				panel: vec![Element::Heading {
+					text: "Stale settings".into(),
+				}],
+				..Default::default()
+			},
+			&state,
+		);
+		let result = shop.result.as_ref().expect("current panel is retained");
+		assert!(matches!(
+			result.output.panel.as_slice(),
+			[Element::Heading { text }] if text == "Current settings"
+		));
+		assert!(shop.status.contains("discarded"), "{}", shop.status);
+	}
+
 	fn entry() -> ExtensionEntry {
 		ExtensionEntry {
 			cover_image: None,
@@ -3025,6 +3665,726 @@ mod tests {
 			update_manifest: None,
 		}
 	}
+
+	#[test]
+	fn details_invokes_only_declared_panel_actions_and_routes_typed_values() {
+		let ctx = egui::Context::default();
+		let state = test_support::demo_state();
+		let mut shop = ExtensionUi::default();
+		let mut plugin = entry();
+		plugin.enabled = true;
+		let action = |id: &str, surface| extensions::Action {
+			id: id.into(),
+			label: format!("{id} action"),
+			surface,
+		};
+		plugin.manifest.actions = vec![
+			action("open", Surface::Panel),
+			action("activate", Surface::Activation),
+			action("compose", Surface::Composer),
+		];
+		shop.set_entries(vec![plugin]);
+		shop.open_details("synthetic.words");
+		for action in ["activate", "compose", "missing"] {
+			shop.invoke_panel(&ctx, &state, "synthetic.words".into(), action.into());
+			assert!(shop.requests.is_empty(), "{action} was not offered");
+			assert_eq!(shop.details.as_deref(), Some("synthetic.words"));
+		}
+		shop.entries[0].enabled = false;
+		shop.invoke_panel(&ctx, &state, "synthetic.words".into(), "open".into());
+		assert!(shop.requests.is_empty(), "disabled plugins stay inert");
+		shop.entries[0].enabled = true;
+		shop.invoke_panel(&ctx, &state, "synthetic.words".into(), "open".into());
+		assert!(shop.details.is_none());
+		let [
+			ExtensionRequest::Invoke {
+				id,
+				invocation,
+				context,
+			},
+		] = shop.requests.as_slice()
+		else {
+			panic!("one declared panel invocation")
+		};
+		assert_eq!(id, "synthetic.words");
+		assert_eq!(invocation.action, "open");
+		assert!(invocation.values.is_empty());
+		assert!(context.app_wide);
+		assert_eq!(context.generation, state.generation);
+
+		shop.present_output(
+			id.clone(),
+			invocation.clone(),
+			context.clone(),
+			Output::default(),
+			&state,
+		);
+		let result = shop.result.as_mut().unwrap();
+		result.values.insert("mode".into(), "URL".into());
+		result.values.insert("enabled".into(), "true".into());
+		result.values.insert("size".into(), "18".into());
+		let followup = result_invocation(result, "apply".into());
+		assert_eq!(followup.action, "apply");
+		assert_eq!(followup.values.get("mode").map(String::as_str), Some("URL"));
+		assert_eq!(
+			followup.values.get("enabled").map(String::as_str),
+			Some("true")
+		);
+		assert_eq!(followup.values.get("size").map(String::as_str), Some("18"));
+		assert!(followup.storage.is_none());
+	}
+
+	#[test]
+	fn details_offers_an_empty_state_and_follows_plugin_reload_and_disable() {
+		let ctx = egui::Context::default();
+		let mut shop = ExtensionUi::default();
+		let mut plugin = entry();
+		plugin.enabled = true;
+		plugin.reviewed = true;
+		plugin.description = "Offline package description".into();
+		shop.set_entries(vec![plugin.clone()]);
+		shop.open_details(&plugin.manifest.id);
+		frame(&ctx, &mut shop, 320.0, vec![]);
+		let labels = frame(&ctx, &mut shop, 320.0, vec![]);
+		let metadata = |key, value| format!("{}: {value}", crate::i18n::translate(key));
+		for expected in [
+			plugin.description.clone(),
+			metadata(
+				"extensions-ui-details-modal-author",
+				&plugin.manifest.author,
+			),
+			metadata(
+				"extensions-ui-details-modal-version",
+				&plugin.manifest.version,
+			),
+			metadata(
+				"extensions-ui-details-modal-license",
+				&plugin.manifest.license,
+			),
+			metadata("extensions-ui-details-modal-plugin-id", &plugin.manifest.id),
+			crate::i18n::translate("extensions-ui-details-modal-no-panel-actions"),
+		] {
+			assert!(
+				labels.iter().any(|(text, _)| *text == expected),
+				"missing {expected}"
+			);
+		}
+		plugin.description = "Reloaded package description".into();
+		shop.set_entries(vec![plugin.clone()]);
+		assert_eq!(shop.details.as_deref(), Some("synthetic.words"));
+		frame(&ctx, &mut shop, 320.0, vec![]);
+		let labels = frame(&ctx, &mut shop, 320.0, vec![]);
+		click(
+			&ctx,
+			&mut shop,
+			320.0,
+			&labels,
+			&crate::i18n::translate("extensions-ui-details-modal-disable"),
+		);
+		assert!(matches!(
+			shop.requests.as_slice(),
+			[ExtensionRequest::Disable { id }] if id == "synthetic.words"
+		));
+		assert!(shop.details.is_none(), "disable closes its details");
+		shop.open_details(&plugin.manifest.id);
+		shop.set_entries(vec![]);
+		assert!(shop.details.is_none(), "removed plugin closes its details");
+	}
+
+	/// Runs one frame that publishes context actions and draws `target`'s plugin entries, and
+	/// returns the drawn text with its screen rectangles.
+	fn context_frame(
+		ctx: &egui::Context,
+		shop: &mut ExtensionUi,
+		state: &State,
+		events: Vec<egui::Event>,
+		target: &extensions::MenuTarget,
+	) -> Vec<(String, egui::Rect)> {
+		menu_frame(ctx, shop, state, events, |ui| {
+			context_menu_items(ui, target.clone())
+		})
+	}
+
+	/// Runs one frame that publishes context actions and then draws `menu`, and returns the
+	/// drawn text with its screen rectangles.
+	fn menu_frame(
+		ctx: &egui::Context,
+		shop: &mut ExtensionUi,
+		state: &State,
+		events: Vec<egui::Event>,
+		mut menu: impl FnMut(&mut egui::Ui),
+	) -> Vec<(String, egui::Rect)> {
+		let input = egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(800.0, 600.0),
+			)),
+			events,
+			..Default::default()
+		};
+		let mut output = ctx.run_ui(input, |ui| {
+			shop.context_menus(ui.ctx(), state);
+			menu(ui);
+		});
+		output.textures_delta.clear();
+		let mut texts = Vec::new();
+		for clipped in &output.shapes {
+			let mut stack = vec![&clipped.shape];
+			while let Some(shape) = stack.pop() {
+				match shape {
+					egui::Shape::Text(text) => {
+						texts.push((text.galley.job.text.clone(), text.visual_bounding_rect()))
+					}
+					egui::Shape::Vec(shapes) => stack.extend(shapes),
+					_ => {}
+				}
+			}
+		}
+		texts
+	}
+
+	fn press_at(at: egui::Pos2) -> Vec<egui::Event> {
+		[true, false]
+			.into_iter()
+			.map(|pressed| egui::Event::PointerButton {
+				pos: at,
+				button: egui::PointerButton::Primary,
+				pressed,
+				modifiers: Default::default(),
+			})
+			.collect()
+	}
+
+	/// Checks that a menu choice runs with the session it was made in, and is dropped when
+	/// the account or connection changed before it was dispatched.
+	#[test]
+	fn context_menu_choice_is_bound_to_the_session_that_made_it() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let mut shop = ExtensionUi::default();
+		let mut enabled = entry();
+		enabled.enabled = true;
+		enabled.manifest.capabilities = vec![Capability::ContextMenus];
+		enabled.manifest.actions = vec![extensions::Action {
+			id: "copy".into(),
+			label: "Copy link".into(),
+			surface: Surface::Server,
+		}];
+		shop.set_entries(vec![enabled]);
+		let target = extensions::MenuTarget::Server {
+			guild_id: "10".into(),
+		};
+		// Each pass publishes the menu, draws the entry and clicks it when asked, then the
+		// next pass dispatches the choice.
+		let choose = |shop: &mut ExtensionUi, state: &State| {
+			let mut at = None;
+			for click in [false, true] {
+				let events = at.map(press_at).filter(|_| click).unwrap_or_default();
+				ctx.run_ui(
+					egui::RawInput {
+						events,
+						..Default::default()
+					},
+					|ui| {
+						shop.context_menus(ui.ctx(), state);
+						context_menu_entries(ui, &target);
+						at = Some(ui.min_rect().left_top() + egui::vec2(20.0, 10.0));
+					},
+				)
+				.drop_without_applying_deltas();
+			}
+		};
+		choose(&mut shop, &state);
+		ctx.run_ui(Default::default(), |ui| {
+			shop.context_menus(ui.ctx(), &state)
+		})
+		.drop_without_applying_deltas();
+		let [ExtensionRequest::Invoke { context, .. }] = shop.requests.as_slice() else {
+			panic!("one invocation queued: {}", shop.requests.len())
+		};
+		assert_eq!(context.generation, state.generation);
+		shop.requests.clear();
+		// A choice made before the session changed is not run for the new one.
+		choose(&mut shop, &state);
+		state.generation += 1;
+		ctx.run_ui(Default::default(), |ui| {
+			shop.context_menus(ui.ctx(), &state)
+		})
+		.drop_without_applying_deltas();
+		assert!(shop.requests.is_empty(), "stale choice dropped");
+		assert!(shop.status.contains("discarded"), "{}", shop.status);
+	}
+
+	/// Checks that only enabled plugins' actions for the clicked menu are listed and that choosing
+	/// one invokes the plugin once with the menu's target.
+	#[test]
+	fn context_menu_lists_enabled_actions_for_its_target_and_invokes_with_ids() {
+		let ctx = egui::Context::default();
+		let state = test_support::demo_state();
+		let mut shop = ExtensionUi::default();
+		let action = |id: &str, label: &str, surface| extensions::Action {
+			id: id.into(),
+			label: label.into(),
+			surface,
+		};
+		let mut enabled = entry();
+		enabled.enabled = true;
+		enabled.manifest.capabilities = vec![Capability::ContextMenus];
+		enabled.manifest.actions = vec![
+			action("copy", "Copy link", Surface::User),
+			action("server", "Server only", Surface::Server),
+		];
+		let mut disabled = entry();
+		disabled.manifest.id = "synthetic.off".into();
+		disabled.manifest.capabilities = vec![Capability::ContextMenus];
+		disabled.manifest.actions = vec![action("off", "Disabled thing", Surface::User)];
+		shop.set_entries(vec![enabled, disabled]);
+		let extensions_label = crate::i18n::translate("timeline-message-actions-extensions");
+		let user = extensions::MenuTarget::User {
+			user_id: "11".into(),
+			guild_id: Some("22".into()),
+			channel_id: None,
+		};
+		let channel = extensions::MenuTarget::Channel {
+			channel_id: "33".into(),
+			guild_id: None,
+		};
+		// Entries are published during the first frame and read by menus from then on.
+		context_frame(&ctx, &mut shop, &state, vec![], &channel);
+		let texts = context_frame(&ctx, &mut shop, &state, vec![], &channel);
+		assert!(
+			!texts.iter().any(|(text, _)| *text == extensions_label),
+			"no submenu without an action for this menu"
+		);
+		let texts = context_frame(&ctx, &mut shop, &state, vec![], &user);
+		let (_, submenu) = texts
+			.iter()
+			.find(|(text, _)| *text == extensions_label)
+			.expect("enabled user action adds the submenu");
+		let mut texts = context_frame(&ctx, &mut shop, &state, press_at(submenu.center()), &user);
+		for _ in 0..3 {
+			if texts.iter().any(|(text, _)| text.ends_with("Copy link")) {
+				break;
+			}
+			texts = context_frame(&ctx, &mut shop, &state, vec![], &user);
+		}
+		let (label, item) = texts
+			.iter()
+			.find(|(text, _)| text.ends_with("Copy link"))
+			.expect("submenu lists the user action")
+			.clone();
+		assert!(
+			!texts
+				.iter()
+				.any(|(text, _)| text.ends_with("Server only") || text.ends_with("Disabled thing")),
+			"only enabled actions for the clicked menu are listed"
+		);
+		assert_eq!(label, "Synthetic word tools · Copy link");
+		assert!(shop.requests.is_empty());
+		context_frame(&ctx, &mut shop, &state, press_at(item.center()), &user);
+		context_frame(&ctx, &mut shop, &state, vec![], &user);
+		let [ExtensionRequest::Invoke { id, invocation, .. }] = shop.requests.as_slice() else {
+			panic!("one invocation queued: {:?}", shop.requests.len())
+		};
+		assert_eq!(id, "synthetic.words");
+		assert_eq!(invocation.action, "copy");
+		assert_eq!(invocation.menu_target.as_deref(), Some(&user));
+		// The choice is consumed: later frames do not invoke again.
+		context_frame(&ctx, &mut shop, &state, vec![], &user);
+		assert_eq!(shop.requests.len(), 1);
+	}
+
+	/// Checks that a DM row's menu lists plugin user and channel actions for that DM, and that
+	/// a user action receives the DM's IDs rather than those of the open server channel.
+	#[test]
+	fn dm_row_menu_targets_the_clicked_dm_not_the_open_conversation() {
+		let ctx = egui::Context::default();
+		let state = test_support::demo_state();
+		let dm = state
+			.channels
+			.iter()
+			.find(|c| c.guild.is_none() && c.kind == 1)
+			.expect("demo has a one-to-one DM");
+		assert_ne!(state.selected, Some(dm.id), "a server channel is open");
+		let user = dm.recipients[0].clone();
+		let mut shop = ExtensionUi::default();
+		let mut enabled = entry();
+		enabled.enabled = true;
+		enabled.manifest.capabilities = vec![Capability::ContextMenus];
+		enabled.manifest.actions = vec![
+			extensions::Action {
+				id: "copy".into(),
+				label: "Copy link".into(),
+				surface: Surface::User,
+			},
+			extensions::Action {
+				id: "archive".into(),
+				label: "Archive DM".into(),
+				surface: Surface::Channel,
+			},
+		];
+		shop.set_entries(vec![enabled]);
+		let (mut profile, mut action) = (crate::profiles::ProfileSession::default(), None);
+		let mut frame = |shop: &mut ExtensionUi, events| {
+			menu_frame(&ctx, shop, &state, events, |ui| {
+				crate::user_menu::contents(
+					ui,
+					&state,
+					&user,
+					crate::user_menu::Place::Conversation(dm.id),
+					&mut profile,
+					&mut action,
+					None,
+				)
+			})
+		};
+		frame(&mut shop, vec![]);
+		let texts = frame(&mut shop, vec![]);
+		let extensions_label = crate::i18n::translate("timeline-message-actions-extensions");
+		let (_, submenu) = texts
+			.iter()
+			.find(|(text, _)| *text == extensions_label)
+			.expect("DM row offers the plugin submenu")
+			.clone();
+		let mut texts = frame(&mut shop, press_at(submenu.center()));
+		for _ in 0..3 {
+			if texts.iter().any(|(text, _)| text.ends_with("Archive DM")) {
+				break;
+			}
+			texts = frame(&mut shop, vec![]);
+		}
+		assert!(
+			texts.iter().any(|(text, _)| text.ends_with("Archive DM")),
+			"channel actions for the DM sit beside user actions"
+		);
+		for heading in [
+			"extensions-ui-menu-group-user",
+			"extensions-ui-menu-group-conversation",
+		] {
+			let heading = crate::i18n::translate(heading);
+			assert!(
+				texts.iter().any(|(text, _)| *text == heading),
+				"{heading} heads its group"
+			);
+		}
+		let (_, item) = texts
+			.iter()
+			.find(|(text, _)| text.ends_with("Copy link"))
+			.expect("user action listed")
+			.clone();
+		frame(&mut shop, press_at(item.center()));
+		frame(&mut shop, vec![]);
+		let [ExtensionRequest::Invoke { invocation, .. }] = shop.requests.as_slice() else {
+			panic!("one invocation queued: {:?}", shop.requests.len())
+		};
+		assert_eq!(
+			invocation.menu_target.as_deref(),
+			Some(&extensions::MenuTarget::User {
+				user_id: user.id.to_string(),
+				guild_id: None,
+				channel_id: Some(dm.id.to_string()),
+			})
+		);
+		// The channel action, chosen separately, targets the clicked DM too.
+		shop.requests.clear();
+		frame(&mut shop, vec![]);
+		let texts = frame(&mut shop, vec![]);
+		let (_, submenu) = texts
+			.iter()
+			.find(|(text, _)| *text == extensions_label)
+			.expect("DM row still offers the plugin submenu")
+			.clone();
+		let mut texts = frame(&mut shop, press_at(submenu.center()));
+		for _ in 0..3 {
+			if texts.iter().any(|(text, _)| text.ends_with("Archive DM")) {
+				break;
+			}
+			texts = frame(&mut shop, vec![]);
+		}
+		let (_, item) = texts
+			.iter()
+			.find(|(text, _)| text.ends_with("Archive DM"))
+			.expect("channel action listed")
+			.clone();
+		frame(&mut shop, press_at(item.center()));
+		frame(&mut shop, vec![]);
+		let [ExtensionRequest::Invoke { invocation, .. }] = shop.requests.as_slice() else {
+			panic!("one invocation queued: {:?}", shop.requests.len())
+		};
+		assert_eq!(invocation.action, "archive");
+		assert_eq!(
+			invocation.menu_target.as_deref(),
+			Some(&extensions::MenuTarget::Channel {
+				channel_id: dm.id.to_string(),
+				guild_id: None,
+			})
+		);
+	}
+
+	/// Checks that profile role chips open a menu only while a plugin offers a role action, and
+	/// that choosing it sends the role's IDs, name and color.
+	#[test]
+	fn role_chips_open_plugin_role_actions_only_when_offered() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::chat_demo_state();
+		let mut snapshot = test_support::permission_snapshot(&state);
+		let guild = snapshot.guilds[0].id;
+		snapshot.guilds[0]
+			.roles
+			.as_mut()
+			.unwrap()
+			.push(model::permissions::Role {
+				name: "Moderator".into(),
+				color: 0x3498db,
+				secondary_color: None,
+				tertiary_color: None,
+				position: 1,
+				hoist: false,
+				managed: false,
+				id: Id(77),
+				bits: 0,
+			});
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::Permissions(client_core::permissions::Event::Snapshot(
+				snapshot,
+			)),
+		});
+		let profile = model::GuildProfile {
+			guild,
+			roles: vec![Id(77)],
+			nick: None,
+			avatar: None,
+			banner: None,
+			bio: String::new(),
+			pronouns: String::new(),
+			joined_at: None,
+		};
+		ctx.enable_accesskit();
+		let mut shop = ExtensionUi::default();
+		// Accessibility nodes of the latest frame: role and label.
+		let nodes = std::cell::RefCell::new(Vec::new());
+		let frame = |shop: &mut ExtensionUi, events: Vec<egui::Event>| {
+			let input = egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(400.0, 300.0),
+				)),
+				events,
+				..Default::default()
+			};
+			let mut output = ctx.run_ui(input, |ui| {
+				shop.context_menus(ui.ctx(), &state);
+				let theme = crate::profiles::Theme::new(&crate::design::palette(ui), None);
+				crate::profiles::role_chips(ui, &theme, &state, Id(42), &profile);
+			});
+			output.textures_delta.clear();
+			*nodes.borrow_mut() = output
+				.platform_output
+				.accesskit_update
+				.as_ref()
+				.map(|update| {
+					update
+						.nodes
+						.iter()
+						.map(|(_, node)| (node.role(), node.label().unwrap_or_default().to_owned()))
+						.collect()
+				})
+				.unwrap_or_default();
+			let mut texts = Vec::new();
+			for clipped in &output.shapes {
+				let mut stack = vec![&clipped.shape];
+				while let Some(shape) = stack.pop() {
+					match shape {
+						egui::Shape::Text(text) => {
+							texts.push((text.galley.job.text.clone(), text.visual_bounding_rect()))
+						}
+						egui::Shape::Vec(shapes) => stack.extend(shapes),
+						_ => {}
+					}
+				}
+			}
+			texts
+		};
+		let secondary = |at: egui::Pos2| {
+			[true, false]
+				.into_iter()
+				.map(|pressed| egui::Event::PointerButton {
+					pos: at,
+					button: egui::PointerButton::Secondary,
+					pressed,
+					modifiers: Default::default(),
+				})
+				.collect::<Vec<_>>()
+		};
+		let chip = |texts: &[(String, egui::Rect)]| {
+			texts
+				.iter()
+				.find(|(text, _)| text == "Moderator")
+				.expect("role chip is drawn")
+				.1
+				.center()
+		};
+		let extensions_label = crate::i18n::translate("timeline-message-actions-extensions");
+		let chip_label = format!("Moderator, #3498DB, {extensions_label}");
+		let chip_id = egui::Id::unique(("profile-role-chip", guild, Id(42), Id(77)));
+		// Without a role action the chip keeps its plain hover behavior: no menu and no button.
+		let texts = frame(&mut shop, vec![]);
+		frame(&mut shop, secondary(chip(&texts)));
+		assert!(!egui::Popup::is_any_open(&ctx), "no menu opens");
+		frame(&mut shop, vec![]);
+		assert!(!egui::Popup::is_any_open(&ctx), "no menu opens later");
+		assert!(
+			!nodes
+				.borrow()
+				.iter()
+				.any(|(role, _)| *role == egui::Role::Button),
+			"a plain chip is not announced as a button"
+		);
+		let mut offered = entry();
+		offered.enabled = true;
+		offered.manifest.capabilities = vec![Capability::ContextMenus];
+		offered.manifest.actions = vec![extensions::Action {
+			id: "copy-color".into(),
+			label: "Copy role color".into(),
+			surface: Surface::Role,
+		}];
+		shop.set_entries(vec![offered]);
+		frame(&mut shop, vec![]);
+		let texts = frame(&mut shop, vec![]);
+		assert!(
+			nodes
+				.borrow()
+				.iter()
+				.any(|(role, label)| *role == egui::Role::Button && *label == chip_label),
+			"the offered chip is a button named after the role: {:?}",
+			nodes.borrow()
+		);
+		let menu_open = |shop: &mut ExtensionUi, mut texts: Vec<(String, egui::Rect)>| {
+			for _ in 0..3 {
+				if texts
+					.iter()
+					.any(|(text, _)| text.ends_with("Copy role color"))
+				{
+					break;
+				}
+				texts = frame(shop, vec![]);
+			}
+			texts
+		};
+		let texts = frame(&mut shop, secondary(chip(&texts)));
+		let texts = menu_open(&mut shop, texts);
+		let item = texts
+			.iter()
+			.find(|(text, _)| text.ends_with("Copy role color"))
+			.expect("role menu lists the action")
+			.1
+			.center();
+		frame(&mut shop, press_at(item));
+		frame(&mut shop, vec![]);
+		let [ExtensionRequest::Invoke { invocation, .. }] = shop.requests.as_slice() else {
+			panic!("one invocation queued: {}", shop.requests.len())
+		};
+		let expected = extensions::MenuTarget::Role {
+			guild_id: guild.to_string(),
+			role_id: "77".into(),
+			user_id: Some("42".into()),
+			name: "Moderator".into(),
+			color: 0x3498db,
+		};
+		assert_eq!(invocation.action, "copy-color");
+		assert_eq!(invocation.menu_target.as_deref(), Some(&expected));
+		shop.requests.clear();
+		// The chip is a button, so a primary click, Enter or Space while focused, and a screen
+		// reader's click all open the same menu without running an action.
+		let key = |key: egui::Key| {
+			[true, false]
+				.into_iter()
+				.map(|pressed| egui::Event::Key {
+					key,
+					physical_key: None,
+					pressed,
+					repeat: false,
+					modifiers: Default::default(),
+				})
+				.collect::<Vec<_>>()
+		};
+		let accessible_click = vec![egui::Event::AccessKitActionRequest(
+			egui::accesskit::ActionRequest {
+				action: egui::accesskit::Action::Click,
+				target_tree: egui::accesskit::TreeId::ROOT,
+				target_node: chip_id.accesskit_id(),
+				data: None,
+			},
+		)];
+		// `true`: the keyboard focus is first moved onto the chip; `false`: it stays elsewhere,
+		// as when a screen reader clicks a control the user never tabbed to.
+		for (input, activation, focused) in [
+			("primary click", None, false),
+			("Enter", Some(key(egui::Key::Enter)), true),
+			("Space", Some(key(egui::Key::Space)), true),
+			("screen reader click", Some(accessible_click.clone()), true),
+			(
+				"unfocused screen reader click",
+				Some(accessible_click),
+				false,
+			),
+		] {
+			for _ in 0..3 {
+				if !egui::Popup::is_any_open(&ctx) {
+					break;
+				}
+				frame(&mut shop, key(egui::Key::Escape));
+			}
+			assert!(
+				!egui::Popup::is_any_open(&ctx),
+				"{input}: menu closed first"
+			);
+			let texts = frame(&mut shop, vec![]);
+			if focused {
+				ctx.memory_mut(|memory| memory.request_focus(chip_id));
+				frame(&mut shop, vec![]);
+			} else {
+				ctx.memory_mut(|memory| memory.surrender_focus(chip_id));
+				frame(&mut shop, vec![]);
+				assert!(
+					!ctx.memory(|memory| memory.has_focus(chip_id)),
+					"{input}: the chip is not focused"
+				);
+			}
+			let events = activation.unwrap_or_else(|| press_at(chip(&texts)));
+			let texts = frame(&mut shop, events);
+			let texts = menu_open(&mut shop, texts);
+			assert!(
+				texts
+					.iter()
+					.any(|(text, _)| text.ends_with("Copy role color")),
+				"{input} opens the role menu"
+			);
+			frame(&mut shop, vec![]);
+			assert!(
+				shop.requests.is_empty(),
+				"{input}: opening the menu does not invoke the action"
+			);
+		}
+		// Choosing the action from a menu opened by a primary click sends the same target.
+		let texts = frame(&mut shop, vec![]);
+		let item = texts
+			.iter()
+			.find(|(text, _)| text.ends_with("Copy role color"))
+			.expect("role menu stays open")
+			.1
+			.center();
+		frame(&mut shop, press_at(item));
+		frame(&mut shop, vec![]);
+		let [ExtensionRequest::Invoke { invocation, .. }] = shop.requests.as_slice() else {
+			panic!("one invocation queued: {}", shop.requests.len())
+		};
+		assert_eq!(invocation.action, "copy-color");
+		assert_eq!(invocation.menu_target.as_deref(), Some(&expected));
+	}
+
 	#[test]
 	fn catalog_refresh_preserves_only_unchanged_reviewed_consent() {
 		let mut shop = ExtensionUi::default();
@@ -3253,7 +4613,7 @@ mod tests {
 				shop.previews
 					.values()
 					.filter_map(|preview| preview.image.as_ref())
-					.map(|image| image.pixels.len() * 4)
+					.map(|image| image.pixels().len() * 4)
 					.sum::<usize>(),
 				22_118_400
 			);

@@ -145,10 +145,46 @@ impl MessagingUi {
 			design::card_divider(ui);
 			design::switch(
 				ui,
+				"reading-chat-reading-settings-hide-blocked-messages",
+				Some("reading-chat-reading-settings-hide-blocked-messages-description"),
+				&mut self.hide_blocked_messages,
+			);
+			design::card_divider(ui);
+			ui.add_enabled_ui(self.hide_blocked_messages, |ui| {
+				design::switch(
+					ui,
+					"reading-chat-reading-settings-hide-ignored-messages",
+					Some("reading-chat-reading-settings-hide-ignored-messages-description"),
+					&mut self.hide_ignored_messages,
+				);
+			});
+			design::card_divider(ui);
+			design::switch(
+				ui,
 				"reading-chat-reading-settings-compact-message-spacing",
 				Some("reading-chat-reading-settings-tighter-gaps-between-message-groups"),
 				&mut value.compact_messages,
 			);
+			design::card_divider(ui);
+			// Appearance › Server tags hides tags everywhere; this switch then shows that it is off.
+			let hidden_everywhere = self.cosmetics.hide_clan_tags;
+			ui.add_enabled_ui(!hidden_everywhere, |ui| {
+				let mut server_tags = !self.hide_chat_server_tags && !hidden_everywhere;
+				if design::switch(
+					ui,
+					"reading-chat-reading-settings-show-server-tags",
+					Some(if hidden_everywhere {
+						"reading-chat-reading-settings-show-server-tags-hidden-everywhere"
+					} else {
+						"reading-chat-reading-settings-show-server-tags-description"
+					}),
+					&mut server_tags,
+				)
+				.changed()
+				{
+					self.hide_chat_server_tags = !server_tags;
+				}
+			});
 			design::card_divider(ui);
 			design::switch(
 				ui,
@@ -158,7 +194,7 @@ impl MessagingUi {
 			);
 			ui.add_enabled_ui(value.double_click_reaction_enabled, |ui| {
 				design::row(ui, "emoji-picker-popup-emoji", None, |ui| {
-					egui::ComboBox::from_id_salt("double-click-reaction")
+					crate::design::Select::from_id_salt("double-click-reaction")
 						.width(96.0)
 						.selected_text(egui::RichText::new(value.double_click_emoji()).size(22.0))
 						.show_ui(ui, |ui| {
@@ -219,6 +255,9 @@ impl MessagingUi {
 			let defaults = ReadingPreferences::default();
 			value.animate_gifs = defaults.animate_gifs;
 			value.hide_media_links = defaults.hide_media_links;
+			self.hide_blocked_messages = false;
+			self.hide_ignored_messages = false;
+			self.hide_chat_server_tags = false;
 			value.compact_messages = defaults.compact_messages;
 			value.double_click_reaction_enabled = defaults.double_click_reaction_enabled;
 			value.double_click_reaction = defaults.double_click_reaction;

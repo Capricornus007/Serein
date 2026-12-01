@@ -12,6 +12,13 @@ Voice is included in every build without a feature flag. Source builds require C
 
 ## Implemented behavior and limits
 
+Hover over the connection icon in the account card to see the latest voice ping.
+Click the icon for the latest and average RTT and a chart of up to 24 recent samples.
+RTT measures the existing voice WebSocket heartbeat and matching ACK. Audio packet
+loss and end-to-end audio delay are separate measurements. Samples stay in memory
+and reset on reconnect or when leaving the call. The synthetic preview is
+`cargo run --locked --features demo -- --demo --demo-voice`.
+
 Resizing the DM or group call stage keeps a conversation following the newest message
 anchored above its composer on every frame. Reading older messages retains the existing
 scroll position instead of forcing the conversation back to the newest message.
@@ -112,7 +119,7 @@ Opening a one-to-one or group DM also requests its existing call state. An ongoi
 **Call in progress** banner and **Join call**, even after ringing stops or this device leaves.
 Join uses the existing connection flow without ringing again; browsing never joins or opens
 audio devices. Incoming ringing retains Answer/Decline. Join is disabled while offline or in a voice-unavailable session. Joining or answering another
-call asks **Switch calls?** before leaving the current call. Ended/unavailable calls disappear.
+call asks **Switch calls?** before leaving the current call; turn off **Confirm before switching calls** in Voice settings to switch without asking. Ended/unavailable calls disappear.
 This uses the existing unofficial Gateway opcode 13 and CALL_CREATE/UPDATE/DELETE contract,
 checked against [discord.py-self's Gateway implementation](https://github.com/dolfies/discord.py-self/blob/master/discord/gateway.py)
 and [call dispatch handling](https://github.com/dolfies/discord.py-self/blob/master/discord/state.py)
@@ -125,7 +132,7 @@ For the owner-controlled live gate, leave the peer connected in a private DM cal
 DM in Serein, wait for the banner, then explicitly Join. Verify no new ring, actual two-way
 audio, leaving/rejoining while the peer stays, and disappearance after the peer ends the call.
 
-Mute/deafen, saved input/output selection and focused V push-to-talk are implemented. Remappable mute and deafen bindings use global native registration when supported and when a modifier is present; they fall back to focused input on Wayland or when registration is unavailable. Settings → Keybinds offers **Enable global keybinds**, saved on this device and enabled by default. Turning it off unregisters global voice shortcuts; mute, deafen and push-to-talk still work while Serein is focused, with the existing text-entry guards. Push-to-talk releases when focus is lost and is disabled while text entry has focus. It remains focused-only by default. Push to Mute is unassigned by default; once bound, holding it mutes the microphone during a call and releasing it restores the previous state, and it registers globally like push-to-talk. Voice and other remappable actions can also use mouse 3, 4 or 5, optionally with modifiers; left and right click cancel recording instead. A bound mouse button no longer starts middle-click autoscroll or back/forward navigation. Mouse bindings work while Serein is focused on every platform and, with global keybinds enabled, are polled globally on Windows only; macOS, X11 and the Wayland portal have no global mouse-button registration. The Keybinds page also lists up to 32 **Custom bindings** that add extra chords to any action, including the four global voice actions. A chord may belong to only one binding, so recording a key or mouse button that is already taken is refused. Devices are initialized only following an explicit call with authenticated empty-room waiting or encrypted readiness, or an explicit local microphone test; no microphone test runs at startup. Acoustic echo cancellation follows the selected input profile; see below for its limits. A microphone that fails to open or start, reports a fatal callback error, or delivers no audio callbacks for five seconds is disabled with a visible warning. The call and speaker playback remain connected, and the client periodically retries microphone setup in the background while selecting another input immediately retries. Transient buffer discontinuities and non-fatal stream glitches do not disable the microphone. Ordinary silence does not trigger the warning. Selected speaker failures can fall back to the default output; an unusable output can still fail the call.
+Mute/deafen, saved input/output selection and focused V push-to-talk are implemented. Remappable voice bindings with a modifier use global native registration when supported; single keys and mouse buttons are watched without being registered on Windows, macOS and X11 (see [platform support](platform-support.md)), and fall back to focused input on Wayland or when neither is available. Push to Talk keeps transmitting for a release delay after the key is let go: 20 ms by default, 0–2,000 ms, matching Discord; while DeepFilterNet runs it adds 20 ms for that suppressor's longer delay (see below). Settings → Keybinds offers **Enable global keybinds**, saved on this device and enabled by default. Turning it off unregisters global voice shortcuts; mute, deafen and push-to-talk still work while Serein is focused, with the existing text-entry guards. While Serein is focused, push-to-talk is disabled while text entry has focus. Push to Mute is unassigned by default; once bound, holding it mutes the microphone during a call and releasing it restores the previous state, and it registers globally like push-to-talk. Voice and other remappable actions can also use mouse 3, 4 or 5, optionally with modifiers; left and right click cancel recording instead. With global keybinds enabled, voice actions can also use a lone Left or Right Ctrl, Shift or Alt (Option on macOS), recorded when the key is released alone; Ctrl+K still records as a combo. A bound mouse button no longer starts middle-click autoscroll or back/forward navigation. Mouse bindings work while Serein is focused on every platform and, with global keybinds enabled, are polled globally on Windows and macOS; X11 polls only the middle button, and the Wayland portal has no global mouse-button registration. The Keybinds page also lists up to 32 **Custom bindings** that add extra chords to any action, including the four global voice actions. A chord may belong to only one binding, so recording a key or mouse button that is already taken is refused. Devices are initialized only following an explicit call with authenticated empty-room waiting or encrypted readiness, or an explicit local microphone test; no microphone test runs at startup. Acoustic echo cancellation follows the selected input profile; see below for its limits. A microphone that fails to open or start, reports a fatal callback error, or delivers no audio callbacks for five seconds is disabled with a visible warning. The call and speaker playback remain connected, and the client periodically retries microphone setup in the background while selecting another input immediately retries. Transient buffer discontinuities and non-fatal stream glitches do not disable the microphone. Ordinary silence does not trigger the warning. Selected speaker failures can fall back to the default output; an unusable output can still fail the call.
 
 One-to-one DM calls accept only their expected peer. Group DM and server calls support up to 64 total participants, with independent bounded decoder/jitter state and mixed mono playback. Only DAVE version 1 is accepted; encryption downgrades and group identities outside the authenticated participant roster fail closed. Stage channels and recording are unsupported. Outgoing screen sharing and macOS camera support is described below. Voice WebSocket resumption has a finite retry budget; an established call can then attempt bounded rejoining after media failure. A resumable main Gateway disconnect preserves the call; a fresh Gateway session invalidates it. Exhausted recovery requires an explicit new call. Voice credentials, ephemeral DAVE identities and audio stay in bounded session memory. The displayed privacy code applies to the current group epoch; identities are not remembered across calls. Comparing codes does not establish long-term identity verification or text-message encryption.
 
@@ -190,13 +197,18 @@ Until actual two-way official-client audio and the relevant encryption/teardown 
 
 ## Server channel workflow and live gate
 
-Select an existing server voice channel to inspect its roster, then explicitly Join. Browsing alone never opens media devices. Participant rows show names/avatars and separate mute/deafen states; the connected channel shows elapsed local connection time. Mute/deafen, audio settings and Leave remain available while reading other channels. Server-enforced mute/deafen cannot be overridden locally. To switch rooms, select the next room and Join, then confirm **Switch call**. The current call closes immediately; the new call waits for the matching service departure acknowledgment and local audio teardown. Cancelling keeps the current call. The pending switch expires after 12 seconds and is cancelled on disconnect, account change or lost target access; it never retries automatically. A rejected/full/inaccessible room fails visibly after the bounded allocation deadline.
+Select an existing server voice channel to inspect its roster, then explicitly Join. Browsing alone never opens media devices. Participant rows show names/avatars and separate mute/deafen states; the connected channel shows elapsed local connection time. Mute/deafen, audio settings and Leave remain available while reading other channels. Server-enforced mute/deafen cannot be overridden locally. To switch rooms, select the next room and Join, then confirm **Switch call** (or turn the confirmation off in Voice settings to switch without the prompt). The current call closes immediately; the new call waits for the matching service departure acknowledgment and local audio teardown. Cancelling keeps the current call. The pending switch expires after 12 seconds and is cancelled on disconnect, account change or lost target access; it never retries automatically. A rejected/full/inaccessible room fails visibly after the bounded allocation deadline.
 
 An authenticated empty room displays “Connected · waiting for others”; audio devices open for local microphone detection, respecting mute, deafen, push-to-talk and SPEAK permission. Captured audio is consumed locally while alone; transmission waits until another participant joins and DAVE is secured. The client does not transmit unencrypted microphone audio to make an empty room appear connected. A server move or changed voice endpoint/session requires an explicit rejoin. A resumable main Gateway disconnect preserves the call; a fresh Gateway session invalidates it. The roster is session-only, bounded to 4,096 entries and 1 MiB, and is cleared on fresh login/resync and relevant access invalidation; during a resumable disconnect it is labeled last-known until missed events replay. Missing user details use a fallback identity rather than fetching a whole guild directory.
 
 Hovering a participant marked LIVE opens a compact still preview when Discord supplies one.
 **Watch Stream** joins that voice channel when no call is active, then starts the existing
-receive-only stream path after the call connects. It never silently switches an active call;
+receive-only stream path after the call connects. Starting to watch also opens that channel's
+stage with the share enlarged, so the stream is visible instead of playing behind another
+conversation. The preview card keeps its anchor while the image loads, and the preview frame
+itself is a watch target with a hover label. Your own live share is labelled “You’re streaming”
+with its action disabled. Multiple live participants in the same channel keep independent cards,
+and moving the pointer into a card keeps it open. It never silently switches an active call;
 hidden or unavailable previews remain explicit. The preview request requires current roster
 state plus VIEW_CHANNEL and CONNECT. This normal-user route remains unofficial and live-unverified.
 
@@ -253,6 +265,10 @@ reopen devices. Lost VIEW_CHANNEL drops the stored roster and hides participant 
 when no call is active; late updates cannot repopulate an inaccessible channel.
 
 
+For both Go Live sending and viewing, UDP discovery retries on the same socket
+at most once per second while waiting for a reply. The handshake retains its
+eight-second discovery deadline.
+
 ## Stream lag and viewer timeouts (October 3, 2026)
 
 Discord identifies error 2012 as a [video viewer timeout](https://support.discord.com/hc/en-us/articles/30952914470807-Discord-Audio-and-Video-Error-Codes-Troubleshooting-Guide),
@@ -292,6 +308,11 @@ choosing a converted format solely by enumeration order. Speaker-open errors
 distinguish busy, disconnected, unsupported-format and permission failures when
 the audio backend identifies them. This fast local change still needs a retry on
 an affected Windows device; it does not establish that every reported failure is fixed.
+
+Call UDP discovery resends the request on the same socket once per second while
+waiting for a reply. It stops on the first valid response or at the existing
+eight-second discovery deadline. The optional diagnostic log records when the
+voice transport is ready and the specific error if its unconfirmed negotiation fails.
 
 Call progress distinguishes requesting allocation, connecting to the voice server, checking the
 UDP network path, securing audio, and opening audio devices. Negotiation errors identify the
@@ -342,7 +363,7 @@ summary. Remove the environment variables to disable diagnostics on the next lau
 
 Each voice stage reports `[calls, total_us, max_us]` over `window_ms`:
 `echo_render` processes speaker reference; `echo_capture` includes the selected microphone
-processing; `noise` isolates RNNoise inference within `echo_capture`
+processing; `noise` isolates RNNoise or DeepFilterNet inference within `echo_capture`
 (WebRTC suppression remains inside the combined processor timing);
 `encode` includes Opus and outgoing encryption; `mix` includes remote Opus decoding; `receive` measures accepted packet decryption/queueing.
 `noise_frames` identifies capture frames processed with suppression enabled.
@@ -352,7 +373,8 @@ full capture/playback worker queues; `stalls` counts transport gaps of at least 
 Stage timings exclude device callbacks, socket waits, device opening and UI rendering.
 These are elapsed times, including scheduler preemption, **not process CPU percentages**.
 `debug=true` identifies a build with debug assertions. Development builds optimize the
-Sonora echo-processing crates, RNNoise (`nnnoiseless` and its FFT chain) and libopus
+Sonora echo-processing crates, RNNoise (`nnnoiseless` and its FFT chain), DeepFilterNet
+(`deepfilternet`) and libopus
 while keeping application code unoptimized and debuggable; release builds remain the reference for overall performance. Rebuild and
 restart to apply this change. Compare speaking, muted and noise-suppression-on/off windows to narrow
 the cause; UI frame diagnostics help identify excessive rendering separately.
@@ -429,11 +451,12 @@ lifecycle gates hide ineligible activity, including while alone.
 
 Voice & Video settings offers three saved profiles:
 
-- **Voice Isolation:** RNNoise suppression, AEC3 echo cancellation, digital automatic gain
-  control (maximum 20 dB), and −55 dBFS input sensitivity.
+- **Voice Isolation:** automatic noise suppression, AEC3 echo cancellation, digital
+  automatic gain control (maximum 20 dB), and −55 dBFS input sensitivity.
 - **Studio:** bypasses processing and sensitivity gating. Manual gain, mute, deafen,
   push-to-talk and permission/security gates still apply.
-- **Custom:** Off, RNNoise, or WebRTC (four suppression strengths);
+- **Custom:** Automatic, Off, RNNoise, WebRTC or DeepFilterNet (WebRTC, DeepFilterNet and
+  Automatic with four suppression strengths);
   independent echo cancellation and automatic gain controls; and optional manual
   sensitivity from −80 to 0 dBFS. The gate uses 3 dB hysteresis, a 200 ms release
   hold and a 5 ms ramp. This controls transmitted audio, not just the speaking glow.
@@ -442,22 +465,62 @@ Switching profiles retains Custom settings; editing a preset starts from its vis
 values. Saved preferences without a profile migrate to Custom with their prior
 RNNoise/Off choice, echo cancellation enabled, and gain control/sensitivity gating off.
 
-The worker processes AEC/WebRTC suppression, then optional RNNoise,
+The worker processes AEC/WebRTC suppression, then optional RNNoise or DeepFilterNet,
 then digital automatic gain, manual gain, the local meter, and sensitivity gating.
 Calls and microphone preview share this path; playback audio is not denoised.
 No DSP runs in rendering or native audio callbacks. Settings replace one fixed-size
 worker snapshot and do not add a queue. Native PCM queues remain eight frames each.
 
-RNNoise uses bundled nnnoiseless 0.5.2. These processors keep bounded session state,
+RNNoise uses bundled nnnoiseless 0.5.2. DeepFilterNet runs the DeepFilterNet3 model
+(48 kHz, 10 ms hops) in `crates/deepfilternet`, a plain-Rust port of the reference
+real-time path with the model weights embedded in the executable. Like the reference
+command line's −15/35/35 dB stage thresholds, it runs both decoder stages on every frame.
+Its strength caps the
+attenuation at 12 dB (Low) or 24 dB (Moderate), runs the full model (High, the default)
+or adds the model's post-filter, which attenuates very noisy sections further (Very
+high). Its STFT overlap and two look-ahead frames delay the microphone by 30 ms, compared
+with 10 ms for RNNoise. Selecting it decodes nothing: the worker builds about 150 KB of
+state in place, and the first frames page the weights in from the executable. Mute,
+device and security resets clear its look-ahead and recurrent history in place.
+
+Automatic, the Voice Isolation choice and the default, runs DeepFilterNet and times every
+10 ms hop on the worker. When the last fifty hops add up to more than 150 ms (3 ms each on
+average, 30% of real time), with no single hop counted for more than 10 ms, RNNoise takes
+over from the next hop. Of the 80 ms of input kept for this, it warms up on the older
+60 ms and queues the newest 20 ms, so it continues two hops behind, where DeepFilterNet's
+delayed output left off. No captured audio is skipped, and the 30 ms delay stays until
+the next reset or until RNNoise stops. Hops from before a capture pause of more
+than a second (mute, push-to-talk) no longer count; the short restart after an overrun
+keeps them. The decision lasts until the suppression choice changes or the call or
+microphone test ends, so a busy device does not switch back and forth; Voice & Video
+settings then says that RNNoise is active and hides the strength, which RNNoise does not
+have. The timing is elapsed time, so load from other programs counts too. Nothing about
+it is stored, and the kept input is cleared on every reset.
+While DeepFilterNet runs, by choice or under Automatic, push-to-talk transmits 20 ms past
+its release delay: the audio leaving the suppressor then is still from before the release
+delay ended. Once Automatic has moved to RNNoise the extra 20 ms no longer applies. Saved
+Custom choices, including RNNoise from
+older versions, are unchanged. These
+processors keep bounded session state,
 with no audio recordings or remote processing. Quality, CPU cost, physical latency and
 cross-platform behavior require owner-operated checks; this local implementation does
 not establish production readiness or superiority over Discord's processing.
 
 ## Screen sharing
 
-In a connected call, select **Share your screen**, choose a display/window, 480p, 720p or 1080p, 15/30/60 fps, cursor visibility and optional **Share system audio**, then select **Share screen**. The screen button changes to **Stop sharing** while starting/sharing; it also remains available in the compact call controls. Call microphone controls remain independent. All presets are selectable without Nitro, but Discord acceptance and sustained frame rate are not guaranteed.
+In a connected call, select **Share your screen**, choose a display/window, then a resolution and frame rate, cursor visibility and optional **Share system audio**, then select **Share screen**. The screen button changes to **Stop sharing** while starting/sharing; it also remains available in the compact call controls. Call microphone controls remain independent. All presets are selectable without Nitro, but Discord acceptance and sustained frame rate are not guaranteed.
 
-480p uses 854×480 pixels and a target video bitrate of 2 Mbps at 15/30 fps or 4 Mbps at 60 fps.
+Starting this device's share plays Discord's screen-share cue. Selecting **Stop sharing** plays the stop cue. Ending the share by leaving the call or logging out does not. The single screen-share sound switch governs both cues.
+
+Like Discord, the quality row offers every choice, smallest first: 480p (854×480), 720p (1280×720), 1080p (1920×1080), 1440p (2560×1440), 2160p (3840×2160), and Source. A preset is an upper bound: a source that fits inside it keeps its native size, rounded down to even pixels, and is never upscaled; a larger source is scaled into the preset. Source is the native size, limited to 3840×2160. The Linux portal picks its display only after Share, so the choice is sent as a bound and the capture worker narrows it to the picked stream's pixel size. The portal's optional `size` is only a first guess, because it is in logical coordinates and xdg-desktop-portal-hyprland omits it; the `pipewiresrc` negotiated caps decide, and the worker reopens the same encoder at the fitted size. A shared window that is resized is re-fitted once its new size holds for 500 ms, so a smaller window is not upscaled. An encoder that fails on the provisional bound before the size is known is retried at the fitted size rather than skipped. Other sources of unknown size (the macOS picker, the whole X11 desktop) keep 1080p, 720p, and 480p without Source. Frame rate is 15, 30, or 60. 90 and 120 appear only when that monitor's refresh rate is at least 90 Hz or 120 Hz. Windows reads the refresh rate with the current display mode. macOS and the Linux portal do not report it, so those paths keep 15/30/60.
+
+Target bitrate is 2 Mbps at 480p, 4 Mbps at 720p, and 8 Mbps at 1080p for 15 and 30 fps. 60 fps doubles that, 90 fps triples it, and 120 fps quadruples it, with a ceiling of 16 Mbps. Above 1080p the 8 Mbps base scales with pixel count, up to 12 Mbps before the frame-rate multiplier; 2160p uses a 16 Mbps base. Encoder support for these sizes depends on the installed hardware and plugins, and the software fallback costs substantially more CPU.
+
+On Windows, set `SEREIN_SCREEN_MAX_BITRATE_KBPS` before starting Serein (for example,
+`4000` for 4 Mbps) to lower the screen-share bitrate target at the selected resolution
+and frame rate. Values from 250 through 16000 are accepted and can only lower the
+selected preset. Transport feedback can reduce the target further. This setting
+limits the encoder target, so bursts and protocol overhead can exceed the value.
 
 Capture uses macOS 14+ ScreenCaptureKit or Windows Graphics Capture. On macOS,
 Share Screen offers the native `SCContentSharingPicker` to choose one display or
@@ -472,7 +535,14 @@ other windows in that application; this is not isolation of one window's audio.
 Serein's own playback remains excluded. No microphone is captured by screen sharing.
 The native picker has not been opened during synthetic verification.
 
-Source discovery alone does not start streaming. Closing or minimizing a selected source may pause frames or end capture, according to the native API. The initial Windows adapter accepts source dimensions up to 3840×2160. Changes to screen-server metadata, lost video permission, leaving the call and logout stop sharing. The sender never starts itself after reconnection.
+Windows 11 builds that expose the "Screenshots and screen recording" privacy page can
+deny programmatic capture to an application until the owner allows it there. Starting a
+share asks Windows for that consent where the platform exposes it; a refusal names the
+setting in the share dialog and the diagnostic log records the reason. The Windows
+permission applies to the exact executable path, so a build run from a new folder can be
+refused even when an installed copy was already allowed.
+
+Source discovery alone does not start streaming. Closing or minimizing a selected source may pause frames or end capture, according to the native API. Windows accepts source dimensions up to 7680×4320 and scales a picture over the 3840×2160 sharing budget into the selected quality as it captures it, so a display above 4K, a window spanning two displays, or a 4K window whose border and title bar push its rectangle past the budget still shares. Changes to screen-server metadata, lost video permission, leaving the call and logout stop sharing. The sender never starts itself after reconnection.
 
 Windows capture requests border removal when the native `IsBorderRequired` API is
 supported (Windows 11), and keeps the system's default border on Windows 10 builds
@@ -481,9 +551,17 @@ request aborting capture startup. Native Windows verification of this correction
 
 Linux uses the desktop ScreenCast portal and PipeWire. Share Screen opens the system
 screen/window picker after the quality dialog; source discovery never opens that picker.
-The default is 720p30. The worker tries modern VA-API, legacy VA-API with CPU scaling,
-NVENC with GPU scaling, NVENC with CPU scaling, then the existing OpenH264 software
-encoder. The call stage identifies the active encoder and software fallback.
+The default is 720p30. In a COSMIC session the worker reads the DRM vendor of the installed
+GPUs and tries the copy-based mode for that vendor first — VA-API with `videoconvertscale`
+on Intel and AMD, NVENC with CPU scaling on NVIDIA — then its zero-copy variant, the other
+vendor's modes, the legacy `vaapih264enc` path, and finally the OpenH264 software encoder.
+A hybrid system prefers VA-API because the compositor usually renders on the integrated GPU.
+The copy has to lead there because xdg-desktop-portal-cosmic offers only DMA-BUF with a
+tiled or compressed modifier: importing those straight into `vapostproc` or EGL fails to
+negotiate, and that portal then stops delivering pictures to every later attempt on the same
+session, which appeared as a permanently black share. Other desktops keep the zero-copy
+order, so they pay neither the copy nor the risk. The call stage identifies the active
+encoder and software fallback.
 On Niri, portal frames receive pipeline running-time timestamps before frame-rate
 filtering. This handles Niri 26.04's constant presentation timestamps, which otherwise
 freeze the preview and prevent video from reaching a viewer who joins later. Detection
@@ -498,9 +576,20 @@ target/debug/examples/linux_screen
 target/debug/examples/linux_screen --niri-timestamps
 ```
 
+Capture pipelines run on GStreamer's monotonic system clock rather than the clock
+pipewiresrc offers. With xdg-desktop-portal-hyprland 1.4.1 that PipeWire clock was observed
+never to advance (zero graph ticks), so GStreamer held every picture after the first: the
+preview froze and the portal repeatedly renegotiated for buffers. That portal also sent no
+pixel aspect, so the first caps filter prefers square pixels instead of letting pipewiresrc
+fixate the scaler's range to 1/2147483647. Scaled output caps carry the requested frame
+rate, so NVENC's GL mixer cannot fixate a different rate from another tee branch. Synthetic
+tests reproduce the clock and pixel-aspect failures. One live call on CachyOS with Hyprland
+0.57.0 and an NVIDIA RTX 3070 stayed smooth for local and remote viewers; GNOME, KDE, other
+wlroots compositors, VA-API and X11 remain untested with the system clock.
+
 GPU buffers stay native where driver/plugin
 negotiation permits; zero-copy is not guaranteed, especially across GPUs. Local preview
-is capped at 640×360/10 fps and suspended when minimized or viewing another channel.
+matches the shared picture size and the chosen frame rate. It pauses when the window is unfocused, minimized, or showing another channel, and the tile then shows a paused-preview message. Focusing that window again shows the retained frame without waiting for another capture event.
 The system picker requires a ScreenCast-capable portal backend. Native X11 sessions
 also offer an explicit “Entire X11 desktop · all monitors · no portal” source using
 GStreamer's `ximagesrc` (Good plugins). This shares the whole desktop, not an individual
@@ -509,7 +598,9 @@ window; cancelling or failing the portal never selects it automatically. The exi
 remains unverified. AV1/H.265 sending is not included.
 
 The legacy fallback requires an available `vaapih264enc` from GStreamer VAAPI;
-`vapostproc` alone does not supply it. It uploads CPU-scaled NV12 frames to the
+`vapostproc` alone does not supply it. Upstream deleted `gstreamer-vaapi` in June 2025 and
+replaced it with the `va` plugin's `vah264enc`, so the legacy mode only helps older
+installs. It uploads CPU-scaled NV12 frames to the
 hardware encoder, so some CPU use remains expected. No legacy plugin or driver is
 installed automatically. Missing or failing encoders continue through the existing
 fallback sequence. Haswell/i965 encoding and live Discord delivery remain unverified.
@@ -537,17 +628,33 @@ and audio remain included. macOS retains ScreenCaptureKit's current-process excl
 
 Linux captures individual playback streams through PulseAudio's per-stream monitor API,
 also implemented by PipeWire's PulseAudio server. It excludes Serein and streams whose
-application identity cannot be established; it never falls back to a whole-output monitor
-or microphone. The ScreenCast portal grants video only; audio uses the existing desktop
-audio access, including Flatpak's PulseAudio socket permission. A separate bounded worker
-handles discovery, capture and mixing outside video encoding and rendering. No applications
-are moved between outputs and no virtual device is installed.
+application identity cannot be established. A PipeWire-proxied stream reports the daemon as
+its process, so Serein's own CPAL playback is recognised by the process ID in its client
+name. It never falls back to a whole-output monitor or microphone. The ScreenCast portal
+grants video only; audio uses the existing desktop audio access, including Flatpak's
+PulseAudio socket permission. A separate bounded worker handles discovery, capture and
+mixing outside video encoding and rendering. No applications are moved between outputs and
+no virtual device is installed.
 
-Windows uses native process loopback with `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`,
-excluding Serein and its child processes across outputs. This requires Windows build 20348+
-(Windows 11 or Windows Server 2022; ordinary Windows 10 22H2 is older). Unsupported systems
-or failed isolation report an audio error; turn audio off to share video alone. There is no
-whole-output fallback. Neither adapter records to disk.
+Windows uses native process loopback. Sharing a window captures only that window's
+application; Store app windows belong to ApplicationFrameHost, so they capture like a screen
+instead. The rest of this paragraph is about sharing a screen. On build 20348+ one capture uses
+`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`, excluding Serein and its child
+processes across outputs. Older Windows 10 builds capture each application's audio session
+with `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`, skipping Serein, its children and
+its ancestors, and mix the results; no exclude attempt is made on those builds, so audio starts
+as soon as the sessions are listed. Playing applications are captured first and idle ones start
+once those are up, and one may take the lane of an idle one when all 16 are in use.
+Applications are activated in parallel, so one that is slow to start does not delay the others,
+and a lane that receives nothing for four seconds while its application is playing is restarted.
+Failed isolation reports an audio error that
+names the Windows error code when there is one; so do a process list that cannot be read in
+full, audio sessions that cannot be inspected, worker threads that cannot be created, and
+capture of every playing application failing for eight seconds (45 when Windows only reports
+a timeout) with none working. Idle or access-denied
+applications and a single lane that restarts while others work are not failures.
+With diagnostics on, the mixer reports 10 ms chunks the stream could not take as `drops`,
+apart from per-application lane writes. Turn audio off to share video alone. There is no whole-output fallback. Neither adapter records to disk.
 
 Native contracts: [PulseAudio per-stream monitoring](https://www.freedesktop.org/wiki/Software/PulseAudio/Documentation/Developer/Clients/WritingVolumeControlUIs/)
 and [Microsoft process-loopback capture](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/).
@@ -583,6 +690,20 @@ keyframes use an unsigned `VT_UI4` value, as required by
 [`CODECAPI_AVEncVideoForceKeyFrame`](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avencvideoforcekeyframe).
 An encoder that rejects a differently typed control causes software fallback.
 
+Rate control is peak-constrained VBR (peak 1.5× the mean, a 250 ms buffer, a
+quality-leaning speed preset), not CBR. On an RX 6800 XT, AMD's MFT in CBR padded
+every picture to exactly bitrate ÷ fps with filler NAL units, ignored the buffer size,
+and sent a periodic IDR of about 240 KB at the 720p30 4 Mbps preset. That is roughly
+half a second of the target rate in one picture. Without RTX every reported loss
+forces a keyframe (at most every 500 ms), so oversized IDRs on a link already full of
+filler can keep the pacer busy with IDRs. That matches a user report of about 5 fps
+with block artifacts on that card; the live effect is unverified. The same synthetic 720p30 desktop
+now averages about 0.7 Mbps with no filler. Screen sharing refreshes with a periodic
+IDR only every 10 seconds; viewers request keyframes on join and on loss. The camera
+keeps its periodic IDR cadence. Encoders that reject a control keep their defaults.
+`cargo test --release -p discord-voice hardware_encoder_sends_no_filler -- --ignored`
+checks the local hardware encoder for filler data and unrequested IDRs.
+
 The MFT's [`cbSize`](https://learn.microsoft.com/en-us/windows/win32/api/mftransform/ns-mftransform-mft_output_stream_info)
 is its minimum output-buffer capacity, not the compressed sample length. Caller-owned
 output allocations may use up to the larger of one bounded 32-bit raw picture and
@@ -608,56 +729,90 @@ the local camera preview for an established call; new camera activation still re
 connected Gateway. Demo mode never requests camera or microphone access.
 
 An explicitly started screen share also shows a separate local tile while alone.
-The worker retains at most one 640×360 RGBA preview (921,600 bytes), updated at
-most ten times per second, plus the bounded UI texture and upload copy. Preview
-resizing and color conversion run on the capture worker. Native raw-frame limits
-still apply; encoding and network transmission wait for secure media readiness.
+The worker retains at most one RGBA preview at the captured picture size, which is the
+source size unless the source is over the 3840×2160 budget and is scaled into the selected
+quality, up to 3840×2160
+(33,177,600 bytes), updated at the chosen frame rate while the preview is showing, plus the bounded UI
+texture and upload copy. Color conversion runs on the capture worker and does not
+shrink the picture. Native raw-frame limits still apply; encoding and network
+transmission wait for secure media readiness.
 Stop, source failure, permission loss, leaving and logout release the preview.
 These paths have synthetic coverage; native camera/screen capture and live Discord
 viewing still require owner-operated validation.
 
-Native capture prefers the closest supported size to the 640×480 encoder, with
+Native capture prefers the closest supported size to the 1280×720 encoder, with
 a 1280×720 input ceiling (DirectShow preserves its existing 1920×1080 fallback).
 macOS and Windows rank native modes by dimension
-distance, then distance from 15 fps; macOS explicitly locks the device format
+distance, then distance from the selected 15 or 30 fps; macOS explicitly locks the device format
 and supported frame duration; AVFoundation aspect fitting preserves nonmatching
 native ratios with black bars before the callback. Windows drivers without
 frame-rate metadata retain their bounded fallback and rank after known rates at
 the same resolution. Linux probes each candidate with its effective
 V4L2 interval before ranking it and reapplies the selected interval after the final
 format change. Drivers without interval metadata rank last at the same resolution.
-Capture is converted to 640×480, capped at 15 encoded frames/second, encoded on a worker with a
-600 kbit/s target (not a measured bandwidth guarantee). The worker prefers the platform
+Capture is converted to 1280×720 (other aspect ratios keep black bars), capped at the
+selected 15 or 30 encoded frames/second, encoded on a worker with a 2.5 Mbit/s target (not
+a measured bandwidth guarantee). The capture rate gate keeps a schedule
+that advances one interval per admitted picture and admits a picture up to a quarter
+interval before its slot, decided on arrival before decoding. A device at the selected rate
+is therefore not halved by delivery jitter, while faster devices average at most that rate;
+a schedule more than one interval behind restarts, so pauses never allow a burst. The
+periodic IDR comes every four seconds at either rate. The worker prefers the platform
 hardware H.264 encoder, the same VideoToolbox and Media Foundation encoders screen sharing
 uses, and VA-API or NVENC through a private GStreamer pipeline on Linux. OpenH264 remains
 the fallback when no hardware encoder is available and when one fails mid-capture, which
 switches the remaining capture to software rather than ending it. Every path requests the
-Baseline profile and codes each picture as an IDR, so the wire format is unchanged; a
-hardware encoder whose output is not independently decodable is rejected in favor of the
-software one. macOS retains one pending
-BGRA frame (1,228,800 bytes). Windows validates each native buffer against a 3,194,880-byte
+Baseline profile and codes predicted pictures between IDRs, which are periodic (every four
+seconds) or requested. Each IDR carries its parameter sets. macOS retains one pending
+BGRA frame (3,686,400 bytes). Windows validates each native buffer against a 6,635,520-byte
 ceiling (including row padding), requests one source buffer and queues at most one
-921,600-byte RGB frame. Linux requests two mapped buffers, accepts at most four of
+2,764,800-byte RGB frame. Linux requests two mapped buffers, accepts at most four of
 4 MiB each, and decodes YUYV or MJPEG on the worker with a 4 MiB JPEG allocation limit.
-One RGB preview, one encoded frame (128 KiB), and up to 256 RTP
-packets from one bounded frame are retained. Frames are independently decodable to tolerate
-drops. DAVE H264 frame encryption precedes RTP fragmentation and the existing authenticated
+One RGB preview, one encoded frame (256 KiB), up to four encoded frames waiting for the
+voice transport (it drains at most four per 20 ms tick), and at most 464 RTP packets are retained; a new frame is queued only
+while fewer than 160 packets wait, and the transport sends at most three camera packets
+every 2 ms. Every encoded picture is numbered. The transport sends a predicted picture
+only when it directly follows the last one sent; any gap (a full channel or backlog, a
+flush mid-frame, camera off, a voice resume, or any DAVE rekey or group change such as
+a participant joining) drops pictures until the next IDR and asks the encoder for one,
+at most every 300 ms; DAVE transitions, group changes and resumes ask immediately and
+clear that limit, so the first predicted picture rejected once sending resumes asks again. RTCP PLI or NACK for the camera SSRC also requests
+an IDR, at most twice a second; the camera sender has no RTX history. DAVE H264 frame encryption precedes RTP fragmentation and the existing authenticated
 UDP transport. No camera recording or cache is created; the codec is included on supported platforms.
 
 Video SSRC assignment, H264 selection and opcode 12 announcements follow the
 [public interoperability implementation](https://github.com/dank074/Discord-video-stream/blob/master/src/client/voice/BaseMediaConnection.ts)
 (checked September 11, 2026); these normal-user video extensions remain unofficial and
-live-unverified. This initial sender has no adaptive
+live-unverified. The camera sender has no adaptive
 bitrate or RTP retransmission. Physical
 permission/device behavior, delivery to the official client and network-loss performance
 require the owner-controlled live gate; an offline launch does not establish those results.
 
+While a call can decode video, Serein acknowledges incoming camera video the same way it
+acknowledges watched streams: one authenticated RTCP reception report per second for the
+video sources that have sent packets (an empty report before any have, so
+`receiver_reports_sent` counts reports, not received video), and at most two transport-wide arrival-feedback reports every
+100 ms for authenticated media carrying the transport sequence extension. Sender reports
+received in the call only update reception-report timing. Serein still generates no REMB
+or claimed available bitrate. Without this feedback, an official macOS client sending
+1280×720 camera video lowered its bitrate from about 1.8 Mbit/s to about 0.13 Mbit/s
+within 15 seconds; with it, the same call held about 2.34 Mbit/s at 30 fps for a minute
+(owner test, November 8, 2026). Diagnostics count these reports in `receiver_reports_sent`
+and `twcc_received/sent/reported/missing/discarded`, and authenticated call video and RTX
+datagrams, counted before RTX restoration, in `video_rtp_bytes/bps`.
+
 Windows, macOS and Linux expose a camera picker in Voice & Video settings and beside both call
-camera controls. Discovery runs on a worker without starting capture. macOS uses AVFoundation device discovery; Linux queries up to 64 V4L2 nodes without configuring or streaming them. Up to
+camera controls. Discovery runs on a worker without starting capture. macOS uses AVFoundation device
+discovery and resolves the Sonoma external and Continuity Camera types only when present. On Ventura
+it falls back to the legacy external camera type. Linux queries up to 64 V4L2 nodes without
+configuring or streaming them. Up to
 32 device IDs (4 KiB each) and names (256 bytes each) are retained. The selected
 ID is session-local. Refresh discovers added/removed devices; a missing selected
 device is reported rather than silently opening another camera. Changing selection
-stops active capture and requires another camera-on click.
+stops active capture and requires another camera-on click. The camera settings menu
+also offers **15 fps** and **30 fps**, defaulting to 30 for each session. Changing
+the rate during a call restarts camera capture at the selected rate; changing it
+during a local preview stops that preview.
 
 Voice & Video also offers an explicit **Preview camera / Stop preview** control outside
 calls. It reuses the bounded camera worker and latest-frame texture; frames have no
@@ -667,11 +822,11 @@ call, settings show the existing call preview. Demo mode never opens a camera.
 Physical capture and native permission behavior still require owner verification.
 
 Media Foundation selects a native mode at or below 1280×720 and uses its
-video processor to resize/convert to 640×480 RGB32.
+video processor to resize/convert to 1280×720 RGB32.
 DirectShow discovery/capture additionally covers virtual cameras such as OBS and
 NVIDIA Broadcast, which may not appear in Media Foundation enumeration.
 Its native input is limited to 1920×1080, converted to RGB24 and fitted into
-640×480 with aspect-preserving nearest-neighbor scaling and black bars. It retains
+1280×720 with aspect-preserving nearest-neighbor scaling and black bars. It retains
 one callback frame (at most 8,294,400 bytes) and validates the negotiated input
 allocator against eight buffers of at most that size each. Vendor-driver and
 upstream decoder allocations remain separate from those application limits.
@@ -680,9 +835,9 @@ Allow desktop camera access in Windows
 Settings > Privacy & security > Camera; Windows N may require the Media Feature
 Pack. Linux tries `/dev/video0` through `/dev/video63` and uses the first accessible
 progressive, single-plane YUYV/MJPEG streaming camera at or below 1280×720.
-Linux fits nonmatching frames into 640×480 with black bars; temporary RGB
-allocations are bounded by one 2,764,800-byte native image, one 921,600-byte
-fitted image and one 921,600-byte output image. The session or sandbox
+Linux fits nonmatching frames into 1280×720 with black bars; temporary RGB
+allocations are bounded by one 2,764,800-byte native image, one 2,764,800-byte
+fitted image and one 2,764,800-byte output image. The session or sandbox
 must already permit access to its device node; this implementation does not request
 camera access through a desktop portal or change device permissions. Cameras
 with no supported mode within the input ceiling are rejected before streaming.
@@ -950,6 +1105,8 @@ between the UDP socket and the display, so a frozen viewer is diagnosed from one
   violates multiple conditions; source/security changes still require normal recovery.
 - `av_timeline_rebases`: timestamp phase changes absorbed without rewinding local video.
 - `receiver_reports_sent`: authenticated RTCP reception reports sent while watching.
+- `camera_send_drops`: outgoing camera datagrams the socket refused; each one discards
+  the queued camera packets and requests a keyframe.
 - `av_audio_reports` / `av_video_reports` / `av_video_synced`: accepted sender timing reports
   and video deadlines mapped to an audio clock. Zero mapped deadlines means the receiver
   has not confirmed a usable cross-media clock and is using fallback pacing.

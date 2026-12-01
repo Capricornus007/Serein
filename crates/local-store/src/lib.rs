@@ -15,6 +15,54 @@ const NATIVE_SCHEMA: u32 = 29;
 const READABLE_SCHEMA: u32 = 29;
 #[derive(serde::Deserialize)]
 struct CachedMentions(#[serde(deserialize_with = "model::deserialize_mentions")] Vec<User>);
+
+fn same_cached_user(old: &User, live: &User) -> bool {
+	old.id == live.id
+		&& old.name == live.name
+		&& old.avatar == live.avatar
+		&& old.discriminator == live.discriminator
+		&& old.kind == live.kind
+		&& old.webhook == live.webhook
+}
+
+/// Compare the fields written to the messages table without allocating or serializing.
+fn same_cached_message(old: &Message, live: &Message) -> bool {
+	old.id == live.id
+		&& old.channel == live.channel
+		&& same_cached_user(&old.author, &live.author)
+		&& old.content == live.content
+		&& old.edited == live.edited
+		&& old.reply_to == live.reply_to
+		&& old.unsupported == live.unsupported
+		&& old.embeds == live.embeds
+		&& old.embeds_suppressed == live.embeds_suppressed
+		&& old.attachments == live.attachments
+		&& old.mentions.len() == live.mentions.len()
+		&& old
+			.mentions
+			.iter()
+			.zip(&live.mentions)
+			.all(|(old, live)| same_cached_user(old, live))
+		&& old.extra_content == live.extra_content
+		&& old.kind == live.kind
+		&& old.reply_deleted == live.reply_deleted
+		&& old.forwarded == live.forwarded
+		&& old.author_roles == live.author_roles
+		&& old.author_nick == live.author_nick
+		&& old.components == live.components
+		&& old.application_id == live.application_id
+		&& old.flags == live.flags
+		&& old.sticker_items == live.sticker_items
+		&& match (old.interaction.as_deref(), live.interaction.as_deref()) {
+			(Some(old), Some(live)) => {
+				old.command == live.command && same_cached_user(&old.user, &live.user)
+			}
+			(None, None) => true,
+			_ => false,
+		} && old.reactions == live.reactions
+		&& old.forward_origin == live.forward_origin
+}
+
 fn parse_author_roles(raw: &str) -> std::result::Result<Vec<Id>, StoreError> {
 	let values: Vec<String> = serde_json::from_str(raw).map_err(|_| StoreError::Incompatible)?;
 	if values.len() > model::permissions::MAX_MEMBER_ROLES {
@@ -44,11 +92,19 @@ pub struct AppPreferences {
 	pub update_nightly: bool,
 	pub notification_options: model::notification_preferences::Device,
 	pub show_hidden_channels: bool,
+	pub text_sizes: model::TextSizes,
 	/// Keep custom emoji that need Nitro out of suggestions and lock them in the picker.
 	pub hide_nitro_emojis: bool,
 	/// Device-local opt-in; older saved preferences deserialize with conversion off.
 	pub convert_emoticons: bool,
-	/// Request a conversation's page while the pointer rests on it; older preferences enable it.
+	/// Hide visible rows authored by blocked users without changing account relationships.
+	pub hide_blocked_messages: bool,
+	/// When the blocked-message filter is on, also hide rows authored by ignored users.
+	pub hide_ignored_messages: bool,
+	/// Leave server tags out of message headers; older preferences keep them shown.
+	pub hide_chat_server_tags: bool,
+	/// Request a conversation's page while the pointer rests on it. Off unless the owner turns
+	/// it on: the official client makes no such requests. A saved value is kept as it is.
 	pub preload_on_hover: bool,
 	/// Show as Idle after 10 minutes of system inactivity; older preferences enable it.
 	pub auto_idle: bool,
@@ -57,6 +113,9 @@ pub struct AppPreferences {
 	/// Keep the home list's message requests section collapsed after a restart.
 	pub message_requests_collapsed: bool,
 	pub hide_window_decorations: bool,
+	/// Linux: replace the system title bar with Serein's own GTK 4 style header bar.
+	/// On by default, including for saved preferences from before the setting existed.
+	pub custom_title_bar: bool,
 	pub primary_color: Option<[u8; 3]>,
 	pub transparency_blur: bool,
 	pub transparency: u8,
@@ -67,6 +126,8 @@ pub struct AppPreferences {
 	#[serde(default)]
 	pub voice_processing: Option<model::voice_settings::VoiceProcessing>,
 	pub voice_push_to_talk: bool,
+	/// Ask before leaving one call to join another; older preferences keep asking.
+	pub confirm_call_switch: bool,
 	pub voice_muted: bool,
 	pub voice_deafened: bool,
 	pub voice_input: Option<String>,
@@ -75,6 +136,14 @@ pub struct AppPreferences {
 	pub output_percent: u16,
 	/// Which GPU renders the window; applied on the next start.
 	pub gpu_preference: model::GpuPreference,
+	/// Preferred graphics API; applied on restart, with Automatic as a driver fallback.
+	pub graphics_api: model::GraphicsApi,
+	/// Repaint every display refresh while the window is focused, so variable refresh rate
+	/// displays hold one rate; older preferences deserialize with it off.
+	pub steady_refresh_rate: bool,
+	/// The one-time offer of the steady refresh rate on a G-SYNC display was answered; absent
+	/// in older preferences, so existing installs are asked once too.
+	pub steady_refresh_prompted: bool,
 	/// Device-local, account-independent keyboard bindings.
 	pub keybinds: model::Keybinds,
 	/// Expanded server folders, bounded so one device preference stays small.
@@ -89,10 +158,11 @@ pub struct AppPreferences {
 	pub image_cache: model::CachePreferences,
 	/// Clock style for message times; older preferences follow the language.
 	pub time_format: model::TimeFormat,
-	/// Owner opt-in: keep saved logins in private plain files when no OS keyring works.
-	pub plaintext_login: bool,
 	/// Owner opt-in diagnostic log; older preferences deserialize with logging off.
 	pub diagnostics_log: diagnostics::Level,
+	/// First-run setup finished or skipped; absent in older preferences, so existing installs
+	/// see it once too.
+	pub setup_done: bool,
 }
 impl Default for AppPreferences {
 	fn default() -> Self {
@@ -104,13 +174,18 @@ impl Default for AppPreferences {
 			update_nightly: true,
 			notification_options: Default::default(),
 			show_hidden_channels: false,
+			text_sizes: model::TextSizes::default(),
 			hide_nitro_emojis: false,
 			convert_emoticons: false,
-			preload_on_hover: true,
+			hide_blocked_messages: false,
+			hide_ignored_messages: false,
+			hide_chat_server_tags: false,
+			preload_on_hover: false,
 			auto_idle: true,
 			hide_title_bar: false,
 			message_requests_collapsed: false,
 			hide_window_decorations: false,
+			custom_title_bar: true,
 			primary_color: None,
 			transparency_blur: false,
 			transparency: 15,
@@ -118,6 +193,7 @@ impl Default for AppPreferences {
 			voice_noise_suppression: true,
 			voice_processing: Some(model::voice_settings::VoiceProcessing::default()),
 			voice_push_to_talk: false,
+			confirm_call_switch: true,
 			voice_muted: false,
 			voice_deafened: false,
 			voice_input: None,
@@ -125,6 +201,9 @@ impl Default for AppPreferences {
 			input_percent: 100,
 			output_percent: 100,
 			gpu_preference: Default::default(),
+			graphics_api: Default::default(),
+			steady_refresh_rate: false,
+			steady_refresh_prompted: false,
 			keybinds: Default::default(),
 			expanded_folders: Vec::new(),
 			user_volumes: Vec::new(),
@@ -132,8 +211,8 @@ impl Default for AppPreferences {
 			cosmetics: Default::default(),
 			image_cache: Default::default(),
 			time_format: Default::default(),
-			plaintext_login: false,
 			diagnostics_log: diagnostics::Level::Off,
+			setup_done: false,
 		}
 	}
 }
@@ -159,6 +238,7 @@ impl AppPreferences {
 			&& self.muted_users.len() <= 64
 			&& self.keybinds.is_valid()
 			&& self.image_cache.is_valid()
+			&& self.text_sizes.is_valid()
 			&& [&self.voice_input, &self.voice_output]
 				.into_iter()
 				.all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))
@@ -378,6 +458,11 @@ impl LocalStore {
 			[],
 			|row| row.get(0),
 		)?;
+		let has_forward_origin: bool = connection.query_row(
+			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='forward_origin')",
+			[],
+			|row| row.get(0),
+		)?;
 		let has_webhook: bool = connection.query_row(
 			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='webhook')",
 			[],
@@ -441,6 +526,10 @@ impl LocalStore {
 
 		if !has_forwarded {
 			transaction.execute_batch("ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0 CHECK(typeof(forwarded)='integer' AND forwarded IN (0,1));")?;
+		}
+		// Nullable, so binaries without it keep reading and writing this schema.
+		if !has_forward_origin {
+			transaction.execute_batch("ALTER TABLE messages ADD COLUMN forward_origin TEXT CHECK(forward_origin IS NULL OR (typeof(forward_origin)='text' AND length(CAST(forward_origin AS BLOB))<=128));")?;
 		}
 		if !has_account_kind {
 			transaction.execute_batch("ALTER TABLE messages ADD COLUMN account_kind INTEGER NOT NULL DEFAULT 0 CHECK(typeof(account_kind)='integer' AND account_kind BETWEEN 0 AND 2);")?;
@@ -979,11 +1068,11 @@ impl LocalStore {
 			}
 		}
 		let mut insert = transaction.prepare_cached(
-            "INSERT OR REPLACE INTO messages(account,channel,id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)")?;
+            "INSERT OR REPLACE INTO messages(account,channel,id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot,forward_origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)")?;
 		for message in messages {
 			if previous
 				.get(&message.id)
-				.is_some_and(|old| *old == *message)
+				.is_some_and(|old| same_cached_message(old, message))
 			{
 				continue;
 			}
@@ -1056,6 +1145,12 @@ impl LocalStore {
 			if embeds.len() > MAX_MEDIA_JSON || attachments.len() > MAX_MEDIA_JSON {
 				return Err(StoreError::Capacity);
 			}
+			let forward_origin = message
+				.forward_origin
+				.filter(|origin| message.forwarded && origin.valid())
+				.map(|origin| serde_json::to_string(&origin))
+				.transpose()
+				.map_err(|_| StoreError::Incompatible)?;
 			let verified_bot = message.author.kind == model::AccountKind::VerifiedBot;
 			let account_kind = if verified_bot {
 				model::AccountKind::Bot
@@ -1093,6 +1188,7 @@ impl LocalStore {
 				interaction,
 				reactions,
 				verified_bot,
+				forward_origin,
 			])?;
 		}
 		drop(insert);
@@ -1126,7 +1222,7 @@ impl LocalStore {
 			let bytes = if (page_count - free_pages) * page_size <= 48 * 1024 * 1024 {
 				0
 			} else {
-				transaction.query_row("SELECT coalesce(sum(length(CAST(content AS BLOB))+length(CAST(name AS BLOB))+length(CAST(original_flags AS BLOB))+length(CAST(components AS BLOB))+length(CAST(sticker_items AS BLOB))+coalesce(length(CAST(application_id AS BLOB)),0)+length(CAST(embeds AS BLOB))+length(CAST(attachments AS BLOB))+length(CAST(mentions AS BLOB))+length(CAST(author_roles AS BLOB))+coalesce(length(CAST(author_nick AS BLOB)),0)+coalesce(length(CAST(interaction AS BLOB)),0)+coalesce(length(CAST(reactions AS BLOB)),0)+256),0) FROM messages",[],|row|row.get(0))?
+				transaction.query_row("SELECT coalesce(sum(length(CAST(content AS BLOB))+length(CAST(name AS BLOB))+length(CAST(original_flags AS BLOB))+length(CAST(components AS BLOB))+length(CAST(sticker_items AS BLOB))+coalesce(length(CAST(application_id AS BLOB)),0)+length(CAST(embeds AS BLOB))+length(CAST(attachments AS BLOB))+length(CAST(mentions AS BLOB))+length(CAST(author_roles AS BLOB))+coalesce(length(CAST(author_nick AS BLOB)),0)+coalesce(length(CAST(interaction AS BLOB)),0)+coalesce(length(CAST(reactions AS BLOB)),0)+coalesce(length(CAST(forward_origin AS BLOB)),0)+256),0) FROM messages",[],|row|row.get(0))?
 			};
 			if channels <= 20 && bytes <= 48 * 1024 * 1024 {
 				break;
@@ -1172,7 +1268,7 @@ impl LocalStore {
 		Ok(saved.is_some_and(|saved| saved == first.to_string()))
 	}
 	pub fn load_channel(&self, account: Id, channel: Id) -> Result<Vec<Message>> {
-		let mut query = self.0.prepare_cached("SELECT id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot FROM messages WHERE account=?1 AND channel=?2 ORDER BY length(id),id LIMIT 500")?;
+		let mut query = self.0.prepare_cached("SELECT id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot,forward_origin FROM messages WHERE account=?1 AND channel=?2 ORDER BY length(id),id LIMIT 500")?;
 		let mut rows = query.query(params![account.to_string(), channel.to_string()])?;
 		let mut messages = Vec::new();
 		let mut bytes = 0;
@@ -1329,6 +1425,17 @@ impl LocalStore {
 				}
 				_ => return Err(StoreError::Incompatible),
 			};
+			let forwarded: bool = row.get(18)?;
+			// The source only adds a link, so an unusable one is dropped rather than rejecting
+			// the window, which would also block saving a fresh page over it.
+			let forward_origin = match row.get_ref(28)? {
+				rusqlite::types::ValueRef::Text(bytes) if forwarded && bytes.len() <= 128 => {
+					serde_json::from_slice(bytes)
+						.ok()
+						.filter(model::ForwardOrigin::valid)
+				}
+				_ => None,
+			};
 			let message = Message {
 				poll: None,
 				sticker_items: serde_json::from_str::<
@@ -1354,6 +1461,7 @@ impl LocalStore {
 				id: parse(row.get(0)?)?,
 				channel,
 				author: User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: parse(row.get(1)?)?,
@@ -1371,7 +1479,8 @@ impl LocalStore {
 				extra_content,
 				kind: row.get(14)?,
 				reply_deleted,
-				forwarded: row.get(18)?,
+				forwarded,
+				forward_origin,
 				interaction,
 				nonce: None,
 				revision: 0,
@@ -2009,12 +2118,59 @@ mod tests {
 		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
 		assert!(!messages[0].forwarded);
 		messages[0].forwarded = true;
+		let origin = model::ForwardOrigin {
+			guild: Some(Id(7)),
+			channel: Id(8),
+			message: Id(9),
+		};
+		messages[0].forward_origin = Some(origin);
 		store.save_channel(Id(1), Id(2), &messages, false).unwrap();
 		drop(store);
 		let store = LocalStore::open(&path).unwrap();
 		let restored = store.load_channel(Id(1), Id(2)).unwrap();
 		assert!(restored[0].forwarded);
+		assert_eq!(restored[0].forward_origin, Some(origin));
 		assert_eq!(restored[0].content, "snapshot text");
+		// An origin on an ordinary row, naming no message, of the wrong type or past its
+		// bound is dropped; the row still loads, so a fresh page can still be saved over it.
+		store
+			.0
+			.execute_batch("PRAGMA ignore_check_constraints=ON;")
+			.unwrap();
+		for corrupt in [
+			"UPDATE messages SET forwarded=0",
+			r#"UPDATE messages SET forward_origin='{"guild":null,"channel":"8","message":"0"}'"#,
+			"UPDATE messages SET forward_origin=X'7B7D'",
+			&format!(
+				r#"UPDATE messages SET forward_origin='{{"guild":"7","channel":"8","message":"9"}}{}'"#,
+				" ".repeat(100)
+			),
+		] {
+			store
+				.0
+				.execute_batch(&format!("SAVEPOINT corrupt; {corrupt};"))
+				.unwrap();
+			let loaded = store.load_channel(Id(1), Id(2)).unwrap();
+			assert!(loaded[0].forward_origin.is_none(), "{corrupt}");
+			assert_eq!(loaded[0].content, "snapshot text");
+			store
+				.0
+				.execute_batch("ROLLBACK TO corrupt; RELEASE corrupt;")
+				.unwrap();
+		}
+		store
+			.0
+			.execute_batch("PRAGMA ignore_check_constraints=OFF;")
+			.unwrap();
+		assert!(
+			store
+				.0
+				.execute(
+					&format!("UPDATE messages SET forward_origin='{}'", "x".repeat(129)),
+					[]
+				)
+				.is_err()
+		);
 		assert!(
 			store
 				.0
@@ -2174,6 +2330,11 @@ mod tests {
 			serde_json::from_str(r#"{"voice_noise_suppression":true}"#).unwrap();
 		assert!(legacy.voice_processing.is_none());
 		assert!(legacy.voice_noise_suppression);
+		assert_eq!(legacy.text_sizes, model::TextSizes::default());
+		assert!(!legacy.hide_blocked_messages && !legacy.hide_ignored_messages);
+		// Preferences saved before the chat switch existed keep server tags in messages.
+		assert!(!legacy.hide_chat_server_tags);
+		assert!(!legacy.setup_done);
 		// Existing serialized bindings omit the newly optional diagnostics shortcut.
 		let mut old_bindings = serde_json::to_value(model::Keybinds::default()).unwrap();
 		old_bindings
@@ -2242,6 +2403,8 @@ mod tests {
 				unread_badge: false,
 				..Default::default()
 			},
+			hide_blocked_messages: true,
+			hide_ignored_messages: true,
 			voice_noise_suppression: true,
 			voice_processing: Some(model::voice_settings::VoiceProcessing::from_legacy(true)),
 			voice_muted: true,
@@ -2249,10 +2412,22 @@ mod tests {
 			voice_input: Some("synthetic microphone".into()),
 			output_percent: 75,
 			gpu_preference: model::GpuPreference::PowerSaving,
+			graphics_api: model::GraphicsApi::OpenGl,
+			text_sizes: model::TextSizes {
+				chat: 120,
+				channels: 90,
+				members: 110,
+			},
+			steady_refresh_rate: true,
+			steady_refresh_prompted: true,
 			..Default::default()
 		};
 		store.save_app_preferences(&value).unwrap();
 		assert_eq!(store.app_preferences().unwrap(), value);
+		value.text_sizes.chat = 126;
+		assert!(store.save_app_preferences(&value).is_err());
+		assert_eq!(store.app_preferences().unwrap().text_sizes.chat, 120);
+		value.text_sizes.chat = 120;
 		value
 			.voice_processing
 			.as_mut()
@@ -2298,12 +2473,17 @@ mod tests {
 		);
 		// Older rows show no cosmetics (they are opt-in) and keep the historical budgets.
 		let legacy: AppPreferences = serde_json::from_str("{}").unwrap();
+		assert_eq!(legacy.graphics_api, model::GraphicsApi::Automatic);
 		assert_eq!(legacy.cosmetics, model::CosmeticPreferences::default());
 		assert_eq!(legacy.image_cache, model::CachePreferences::default());
 		assert_eq!(legacy.time_format, model::TimeFormat::Auto);
 		assert!(
 			legacy.auto_idle,
 			"older preferences enable Go idle when away"
+		);
+		assert!(
+			legacy.confirm_call_switch,
+			"older preferences keep confirming call switches"
 		);
 		for (key, format) in [
 			("12-hour", model::TimeFormat::TwelveHour),
@@ -2340,13 +2520,18 @@ mod tests {
 				.0
 				.execute(
 					"INSERT INTO app_preferences VALUES(1,?1)",
-					[r#"{"gpu_preference":"quantum-gpu"}"#],
+					[
+						r#"{"gpu_preference":"quantum-gpu","graphics_api":"future-api","steady_refresh_rate":true}"#,
+					],
 				)
 				.unwrap();
 			assert_eq!(
 				store.app_preferences().unwrap().gpu_preference,
 				model::GpuPreference::Automatic
 			);
+			let saved = store.app_preferences().unwrap();
+			assert_eq!(saved.graphics_api, model::GraphicsApi::Automatic);
+			assert!(saved.steady_refresh_rate);
 		}
 	}
 	use super::*;
@@ -2551,6 +2736,36 @@ mod tests {
 		assert_eq!(messages[0].extra_content.bits(), 0);
 		drop(store);
 		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn message_cache_skips_writes_for_session_only_usernames() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','original',0,0)", []).unwrap();
+		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
+		let author = messages[0].author.clone();
+		messages[0].mentions.push(author.clone());
+		messages[0].interaction = Some(Box::new(model::Interaction {
+			user: author,
+			command: "synthetic".into(),
+		}));
+		store.save_channel(Id(1), Id(2), &messages, false).unwrap();
+		store.0.execute_batch("CREATE TRIGGER reject_message_write BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END;").unwrap();
+		messages[0].author.username = Some("author".into());
+		messages[0].mentions[0].username = Some("mention".into());
+		messages[0].interaction.as_mut().unwrap().user.username = Some("invoker".into());
+		store.save_channel(Id(1), Id(2), &messages, false).unwrap();
+		messages[0].content = "edited".into();
+		assert!(store.save_channel(Id(1), Id(2), &messages, false).is_err());
+		store
+			.0
+			.execute_batch("DROP TRIGGER reject_message_write;")
+			.unwrap();
+		store.save_channel(Id(1), Id(2), &messages, false).unwrap();
+		assert_eq!(
+			store.load_channel(Id(1), Id(2)).unwrap()[0].content,
+			"edited"
+		);
 	}
 
 	#[test]
@@ -3295,6 +3510,7 @@ mod tests {
 		assert!(messages[0].mentions.is_empty());
 		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "kept draft");
 		messages[0].mentions = vec![User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: Id(5),
@@ -3501,6 +3717,7 @@ mod tests {
 				id: Id(100),
 				channel: Id(channel),
 				author: User {
+					username: None,
 					primary_guild: None,
 					cosmetics: None,
 					id: Id(1),
@@ -3520,6 +3737,7 @@ mod tests {
 				reply_deleted: false,
 				interaction: None,
 				forwarded: false,
+				forward_origin: None,
 				embeds: vec![model::Embed {
 					title: Some("Cached synthetic embed".into()),
 					..Default::default()

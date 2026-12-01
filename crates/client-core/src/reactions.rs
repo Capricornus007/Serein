@@ -661,6 +661,8 @@ mod tests {
 			selected: Some(channel),
 			user: Some(message.author.clone()),
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -686,6 +688,7 @@ mod tests {
 			panic!()
 		};
 		let user = |id| User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: Id(id),
@@ -748,6 +751,8 @@ mod tests {
 				selected: Some(channel),
 				user: Some(message.author.clone()),
 				channels: vec![Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: channel,
 					guild: None,
 					parent_id: None,
@@ -1013,6 +1018,8 @@ mod tests {
 				selected: Some(channel),
 				user: Some(message.author.clone()),
 				channels: vec![Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: channel,
 					guild: None,
 					parent_id: None,
@@ -1278,6 +1285,7 @@ mod tests {
 	#[test]
 	fn reaction_permissions_distinguish_existing_emoji_and_late_reads() {
 		let user = User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: Id(2),
@@ -1294,6 +1302,7 @@ mod tests {
 			selected: Some(Id(10)),
 			user: Some(user.clone()),
 			guilds: vec![model::Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				id: Id(1),
@@ -1302,6 +1311,8 @@ mod tests {
 				emojis: None,
 			}],
 			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(10),
 				guild: Some(Id(1)),
 				kind: 0,
@@ -1376,6 +1387,7 @@ mod tests {
 					reply_deleted: false,
 					interaction: None,
 					forwarded: false,
+					forward_origin: None,
 					unsupported: false,
 					components: vec![],
 					application_id: None,

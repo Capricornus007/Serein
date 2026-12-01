@@ -7,6 +7,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Maximum rendered source bytes; metadata fingerprints use the same boundary.
 pub(crate) const MAX_INPUT: usize = 8192;
+/// Corners of the plate behind inline code, timestamps, mentions and revealed spoilers.
+pub(crate) const INLINE_PLATE_RADIUS: egui::CornerRadius = egui::CornerRadius::same(4);
 const MAX_EVENTS: usize = 512;
 const MAX_DEPTH: usize = 16;
 const MAX_LINKS: usize = 16;
@@ -28,6 +30,122 @@ pub(crate) struct PreviewEmoji {
 enum PreviewImage {
 	Emoji(usize),
 	Channel(crate::icons::Icon),
+}
+
+/// Longer than every name in the bundled shortcode table (the longest is 76 bytes).
+const SHORTCODE_MAX: usize = 80;
+
+fn shortcode_emoji(name: &str) -> Option<&'static str> {
+	static TABLE: std::sync::OnceLock<HashMap<String, &'static str>> = std::sync::OnceLock::new();
+	let table = TABLE.get_or_init(|| {
+		let mut table = HashMap::new();
+		for (emoji, primary, aliases) in crate::emoji_picker::discord_names() {
+			for name in std::iter::once(*primary).chain(aliases.split(',')) {
+				if !name.is_empty() {
+					table.entry(name.to_ascii_lowercase()).or_insert(*emoji);
+				}
+			}
+		}
+		table
+	});
+	if name.bytes().any(|b| b.is_ascii_uppercase()) {
+		table.get(&name.to_ascii_lowercase()).copied()
+	} else {
+		table.get(name).copied()
+	}
+}
+
+const URL_WRAPPERS: [char; 9] = ['(', '[', '{', '"', '\'', '*', '_', '~', '|'];
+
+fn strip_url_wrappers(word: &str) -> &str {
+	word.trim_start_matches(URL_WRAPPERS)
+}
+
+fn starts_with_www(word: &str) -> bool {
+	strip_url_wrappers(word)
+		.get(..4)
+		.is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+}
+
+/// Source-text prefix of the current whitespace-delimited word before `start`, so URL
+/// detection survives pulldown-cmark splitting one word across decoded entities.
+fn source_word_prefix(source: &str, start: usize) -> &str {
+	let word_start = source[..start]
+		.char_indices()
+		.rfind(|(_, c)| c.is_whitespace())
+		.map_or(0, |(index, space)| index + space.len_utf8());
+	&source[word_start..start]
+}
+
+/// Expand `:name:` standard shortcodes in ordinary prose. Callers pass only non-code text.
+/// A colon glued to a preceding word or `<` is left alone, which keeps `<:name:id>`,
+/// `<a:name:id>`, `<t:100:R>`, `10:30` and URL paths intact; unknown names stay literal.
+fn expand_shortcodes<'a>(text: &'a str, source: &str, start: usize) -> std::borrow::Cow<'a, str> {
+	if !text.contains(':') {
+		return text.into();
+	}
+	let prefix = source_word_prefix(source, start);
+	let prefix_only_wrappers = strip_url_wrappers(prefix).is_empty();
+	let bytes = text.as_bytes();
+	let mut output = String::new();
+	let mut copied = 0;
+	let mut at = 0;
+	// Start of the whitespace-delimited word holding the current colon, advanced
+	// incrementally so long runs without whitespace stay linear.
+	let mut word = 0;
+	let mut scanned = 0;
+	// Whether the current word holds a URL (`://` or leading `www.` in the word prefix).
+	let mut url = prefix.contains("://") || starts_with_www(prefix);
+	while let Some(offset) = text[at..].find(':') {
+		let open = at + offset;
+		at = open + 1;
+		let name_len = bytes[at..]
+			.iter()
+			.take(SHORTCODE_MAX + 1)
+			.take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+			.count();
+		let close = at + name_len;
+		if name_len == 0 || name_len > SHORTCODE_MAX || bytes.get(close) != Some(&b':') {
+			continue;
+		}
+		if text[..open]
+			.chars()
+			.next_back()
+			.is_some_and(|c| c.is_alphanumeric() || c == '<')
+		{
+			continue;
+		}
+		if let Some((index, space)) = text[scanned..open]
+			.char_indices()
+			.rfind(|(_, c)| c.is_whitespace())
+		{
+			word = scanned + index + space.len_utf8();
+			url = false;
+		}
+		// Only the unscanned part of the word, plus two bytes for a `://` split at the seam.
+		let mut from = word.max(scanned.saturating_sub(2));
+		while !text.is_char_boundary(from) {
+			from -= 1;
+		}
+		url |= text[from..open].contains("://");
+		scanned = open;
+		// A URL is literal text; skip any word that looks like one.
+		if url || ((word > 0 || prefix_only_wrappers) && starts_with_www(&text[word..])) {
+			continue;
+		}
+		let Some(emoji) = shortcode_emoji(&text[at..close]) else {
+			continue;
+		};
+		output.push_str(&text[copied..open]);
+		output.push_str(emoji);
+		copied = close + 1;
+		at = copied;
+	}
+	if copied == 0 {
+		return text.into();
+	}
+	output.push_str(&text[copied..]);
+	output.into()
 }
 
 /// True when the raw source escapes the token at `at` with an odd run of backslashes.
@@ -221,6 +339,8 @@ struct Style {
 	spoiler: Option<u8>,
 	/// Fenced code block index; the block widget replaces these spans when shown.
 	block: Option<u8>,
+	/// A list item's indent and bullet or number; the item's wrapped rows line up after it.
+	list_marker: bool,
 }
 
 /// Split styled text into Unicode BiDi runs in visual order. The text inside each run stays in
@@ -398,6 +518,18 @@ impl FormatCache {
 		self.get_part(id, 0, source)
 	}
 	pub fn get_part(&mut self, message: Id, part: u16, source: &str) -> &Formatted {
+		self.get_part_styled(message, part, source, false)
+	}
+	/// Like `get_part`, but with every span bold, as embed field names render. The source is
+	/// parsed unmodified, so its own markdown cannot unbalance injected `**` delimiters. A part
+	/// id must always be requested with the same `strong` value.
+	pub(crate) fn get_part_styled(
+		&mut self,
+		message: Id,
+		part: u16,
+		source: &str,
+		strong: bool,
+	) -> &Formatted {
 		let id = (message, part);
 		self.clock += 1;
 		if self
@@ -415,7 +547,12 @@ impl FormatCache {
 			while !source.is_char_boundary(end) {
 				end -= 1;
 			}
-			let parsed = Formatted::parse(source);
+			let mut parsed = Formatted::parse(source);
+			if strong {
+				for (_, style) in &mut parsed.spans {
+					style.strong = true;
+				}
+			}
 			let source = source[..end].to_owned();
 			self.bytes += source.capacity() + parsed.bytes();
 			self.entries.insert(id, (source, parsed, self.clock));
@@ -546,10 +683,31 @@ pub(super) fn discord_chat_link(input: &str) -> Option<ChatLink> {
 	})
 }
 
+fn copy_link(ui: &mut egui::Ui, url: &str) {
+	if ui
+		.button(crate::i18n::translate("attachments-media-menu-copy-link"))
+		.clicked()
+	{
+		ui.ctx().copy_text(url.to_owned());
+		ui.close();
+	}
+}
+
 pub(super) fn confirm_external_link(
 	ctx: &egui::Context,
 	opening: &mut Option<String>,
 	confirm_links: bool,
+) {
+	confirm_external_link_noting(ctx, opening, confirm_links, false);
+}
+
+/// Like [`confirm_external_link`]; `truncated` always asks first and says that only the start
+/// of the text fits in the destination, so a shortened translation is never sent silently.
+pub(super) fn confirm_external_link_noting(
+	ctx: &egui::Context,
+	opening: &mut Option<String>,
+	confirm_links: bool,
+	truncated: bool,
 ) {
 	let Some(target) = opening.as_deref().and_then(external_url) else {
 		*opening = None;
@@ -574,7 +732,7 @@ pub(super) fn confirm_external_link(
 				})
 			})
 	});
-	if !confirm_links || discord {
+	if !truncated && (!confirm_links || discord) {
 		ctx.open_url(egui::OpenUrl::new_tab(target));
 		*opening = None;
 		return;
@@ -585,9 +743,11 @@ pub(super) fn confirm_external_link(
 		"confirm-external-link",
 		crate::i18n::translate("markdown-confirm-external-link-open-external-link"),
 	)
-	.subtitle(crate::i18n::translate(
-		"markdown-confirm-external-link-this-destination-opens-in-your-default-browser",
-	))
+	.subtitle(crate::i18n::translate(if truncated {
+		"markdown-confirm-external-link-only-the-start-fits"
+	} else {
+		"markdown-confirm-external-link-this-destination-opens-in-your-default-browser"
+	}))
 	.width(460.0)
 	.show(ctx, |d| {
 		d.content(|ui| {
@@ -770,15 +930,15 @@ fn invisible(chr: char) -> bool {
 		|| matches!(chr, '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
 }
 
-/// Text and background of a role or mass mention: the role's own color, like Discord,
-/// with the text adjusted for contrast. Uncolored roles use the mention palette.
+/// Text and background of a role or mass mention: the role's own color, like Discord.
+/// Colored text is adjusted for contrast against the tinted pill, not the bare panel.
+/// Uncolored roles use the mention palette.
 fn mention_colors(ui: &egui::Ui, role_color: Option<u32>) -> (egui::Color32, egui::Color32) {
 	let colors = crate::design::palette(ui);
 	match role_color.filter(|rgb| *rgb != 0) {
 		Some(rgb) => {
-			let [r, g, b] = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
-			let background = egui::Color32::from_rgba_unmultiplied(r, g, b, 38);
-			let behind = ui.visuals().panel_fill;
+			let (background, behind) =
+				crate::design::role_mention_fill(rgb, ui.visuals().panel_fill);
 			(
 				crate::design::role_name_color(rgb, behind, colors.mention_text),
 				background,
@@ -1016,14 +1176,20 @@ impl Formatted {
 						}
 						Tag::List(start) => lists.push(start),
 						Tag::Item => {
-							output.push(&"  ".repeat(lists.len().saturating_sub(1)), style);
-							match lists.last_mut() {
+							let indent = "  ".repeat(lists.len().saturating_sub(1));
+							let marker = match lists.last_mut() {
 								Some(Some(number)) => {
-									output.push(&format!("{number}. "), style);
+									let marker = format!("{indent}{number}. ");
 									*number = number.saturating_add(1);
+									marker
 								}
-								_ => output.push("• ", style),
-							}
+								_ => format!("{indent}• "),
+							};
+							let list_marker = Style {
+								list_marker: true,
+								..style
+							};
+							output.push(&marker, list_marker);
 						}
 						Tag::Link {
 							dest_url,
@@ -1108,8 +1274,10 @@ impl Formatted {
 							text.chars().next().map_or(0, char::len_utf8)
 						};
 						output.push(&text[..escaped], style);
+						let expanded =
+							expand_shortcodes(&text[escaped..], input, range.start + escaped);
 						if !output.push_spoiler_literal(
-							&text[escaped..],
+							&expanded,
 							style,
 							&mut open_spoiler,
 							&mut regions,
@@ -1554,7 +1722,7 @@ impl Formatted {
 			.any(|(_, style)| matches!(style.timestamp, Some((_, b'R'))))
 		{
 			ui.ctx()
-				.request_repaint_after(std::time::Duration::from_secs(20));
+				.request_repaint_after(crate::local_time::TIMESTAMP_REFRESH);
 		}
 		// Wrapping rows only grow around widgets placed after the tallest one, so a
 		// mention before an emoji would keep the body line height and ride above the
@@ -1597,11 +1765,19 @@ impl Formatted {
 				ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 				ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 				let reserve = |ui: &mut egui::Ui| {
-					if let Some(height) = line {
+					// A zero-width allocation never intersects egui's current row, so egui
+					// restarts the row at the reservation's height. On a taller row (a heading)
+					// that shrank it, and an inline item wrapping below rose into the heading.
+					if let Some(height) = line
+						&& ui.cursor().height() < height
+					{
 						ui.allocate_space(egui::vec2(0.0, height));
 					}
 				};
 				let mut start = 0;
+				// A formatted LTR paragraph is classified once, rather than rescanning
+				// its remaining suffix for every inline style or action.
+				let mut ltr_until = 0;
 				while start < spans.len() {
 					// Discord's quote rail spans the whole block: a nested run keeps every
 					// wrapped line inside the indent, and the rail is painted around it.
@@ -1653,6 +1829,39 @@ impl Formatted {
 						}
 						start += count;
 						continue;
+					}
+					if start >= ltr_until
+						&& spans[start].1.block.is_none()
+						&& (quoted || !spans[start].1.quote)
+					{
+						let count = spans[start..]
+							.iter()
+							.take_while(|(_, style)| {
+								style.block.is_none() && (quoted || !style.quote)
+							})
+							.count();
+						let paragraph = &spans[start..start + count];
+						if paragraph.iter().any(|(text, style)| {
+							style
+								.spoiler
+								.is_none_or(|region| *render.revealed & (1_u32 << region) != 0)
+								&& text.chars().any(|chr| {
+									matches!(
+										unicode_bidi::bidi_class(chr),
+										unicode_bidi::BidiClass::R
+											| unicode_bidi::BidiClass::AL
+											| unicode_bidi::BidiClass::RLE
+											| unicode_bidi::BidiClass::RLO
+											| unicode_bidi::BidiClass::RLI
+									)
+								})
+						}) {
+							reserve(ui);
+							self.show_rtl(ui, paragraph, render);
+							start += count;
+							continue;
+						}
+						ltr_until = start + count;
 					}
 					let spoiler = spans[start].1.spoiler;
 					if let Some(region) = spoiler
@@ -1818,6 +2027,7 @@ impl Formatted {
 								webhook: false,
 								kind: Default::default(),
 								discriminator: 0,
+								username: None,
 								primary_guild: None,
 								cosmetics: None,
 							});
@@ -1953,7 +2163,7 @@ impl Formatted {
 							Self::show_emoji(
 								&[(label.clone(), Style::default())],
 								ui,
-								true,
+								Some(url),
 								false,
 								render.images,
 								render.demo,
@@ -1965,19 +2175,22 @@ impl Formatted {
 							)
 							.on_hover_text(url)
 						} else if let Some(pill) = &pill {
-							pill.show(
-								ui,
-								render.images,
-								render.demo,
-								render.line,
-								Some((&mut *render.surface, url)),
-							)
-							.on_hover_text(url)
+							let response = pill
+								.show(
+									ui,
+									render.images,
+									render.demo,
+									render.line,
+									Some((&mut *render.surface, url)),
+								)
+								.on_hover_text(url);
+							response.context_menu(|ui| copy_link(ui, url));
+							response
 						} else {
 							Self::show_emoji(
 								spans,
 								ui,
-								true,
+								Some(url),
 								self.jumbo,
 								render.images,
 								render.demo,
@@ -2004,7 +2217,7 @@ impl Formatted {
 						Self::show_emoji(
 							spans,
 							ui,
-							false,
+							None,
 							self.jumbo,
 							render.images,
 							render.demo,
@@ -2054,7 +2267,7 @@ impl Formatted {
 				ui.set_width(width);
 				ui.add_space(4.0);
 				let frame = egui::Frame::new()
-					.fill(card_surface.fill(ui, ui.visuals().code_bg_color))
+					.fill(card_surface.fill(ui, ui.visuals().code.bg_color))
 					.stroke(Stroke::new(1.0, colors.border))
 					.corner_radius(6)
 					.inner_margin(egui::Margin::symmetric(10, 8));
@@ -2179,6 +2392,404 @@ impl Formatted {
 		}
 		response
 	}
+	/// A whole bidi paragraph must include inline actions before visual ordering.
+	fn show_rtl(&self, ui: &mut egui::Ui, spans: &[(String, Style)], render: &mut Render<'_>) {
+		enum Action {
+			None,
+			Link(usize),
+			Spoiler,
+			User(Id),
+			Channel(Id),
+			Emoji,
+		}
+		struct Object {
+			text: String,
+			custom: Option<Id>,
+			image: Option<egui::Image<'static>>,
+			fallback: Option<std::sync::Arc<egui::epaint::Galley>>,
+			spoiler: Option<u8>,
+		}
+		let mut actions = Vec::new();
+		let mut action_labels = Vec::new();
+		let mut objects = Vec::new();
+		let mut inputs = Vec::new();
+		let size = crate::emoji::inline_size(ui);
+		let mut atlas = None;
+		let mut hidden = None;
+		for (text, style) in spans {
+			if let Some(region) = style.spoiler
+				&& *render.revealed & (1_u32 << region) == 0
+			{
+				if hidden == Some(region) {
+					continue;
+				}
+				hidden = Some(region);
+				let label = crate::i18n::translate("markdown-show-run-reveal-spoiler");
+				let width = ui
+					.painter()
+					.layout_no_wrap(
+						label.clone(),
+						egui::TextStyle::Body.resolve(ui.style()),
+						ui.visuals().text_color(),
+					)
+					.size()
+					.x + 12.0;
+				let object = objects.len();
+				objects.push(Object {
+					text: label.clone(),
+					custom: None,
+					image: None,
+					fallback: None,
+					spoiler: Some(region),
+				});
+				let action = actions.len();
+				actions.push(Action::Spoiler);
+				action_labels.push(label.clone());
+				inputs.push(crate::rtl::Span {
+					text: label,
+					format: crate::emoji::inline_format(ui, width, size),
+					action,
+					object: Some(object),
+					copy: false,
+				});
+				continue;
+			}
+			hidden = None;
+			let mut style = *style;
+			let resolved;
+			let text = if let Some(id) = style.mention {
+				resolved = crate::mentions::mention_label(id, render.users, render.source);
+				style.mass_mention = true;
+				&resolved
+			} else if let Some(id) = style.channel {
+				if let Some(name) = channel_reference_name(id, render.channels, render.source) {
+					resolved = format!("#{name}");
+					style.mass_mention = true;
+					&resolved
+				} else if render.channels.iter().all(|channel| channel.id != id) {
+					resolved = "#unknown-channel".into();
+					style.mass_mention = true;
+					&resolved
+				} else {
+					// Known unsupported channel kinds retain their literal, inert token.
+					style.channel = None;
+					text
+				}
+			} else if let Some(id) = style.role {
+				resolved = format!(
+					"@{}",
+					render
+						.roles
+						.iter()
+						.find(|role| role.id == id)
+						.map_or("unknown-role", |role| role.name.as_str())
+				);
+				style.mass_mention = true;
+				style.role_color = render
+					.roles
+					.iter()
+					.find(|role| role.id == id)
+					.map(|role| role.color)
+					.filter(|color| *color != 0);
+				&resolved
+			} else if let Some((seconds, kind)) = style.timestamp {
+				resolved = crate::local_time::discord_timestamp(seconds, kind)
+					.unwrap_or_else(|| text.clone());
+				&resolved
+			} else {
+				text
+			};
+			let action = actions.len();
+			actions.push(if let Some(link) = style.link {
+				Action::Link(link)
+			} else if let Some(id) = style.mention {
+				Action::User(id)
+			} else if let Some(id) = style.channel {
+				Action::Channel(id)
+			} else {
+				Action::None
+			});
+			action_labels.push(text.clone());
+			// Bare Discord message links keep the same channel jump pill as ordinary text.
+			if let Some(link) = style.link
+				&& text == &self.links[link]
+				&& let Some(jump) = discord_chat_link(text).filter(|jump| jump.message.is_some())
+			{
+				let label = channel_reference_name(jump.channel, render.channels, render.source)
+					.map_or_else(|| "#unknown-channel".into(), |name| format!("#{name}"));
+				action_labels[action] = label.clone();
+				let mut pill_style = style;
+				pill_style.mass_mention = true;
+				pill_style.strong = true;
+				pill_style.link = None;
+				let mut job = LayoutJob::default();
+				job.append(&label, 0.0, Self::format(ui, &pill_style));
+				let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+				let object = objects.len();
+				inputs.push(crate::rtl::Span {
+					text: text.clone(),
+					format: crate::emoji::inline_format(ui, galley.size().x, galley.size().y),
+					action,
+					object: Some(object),
+					copy: true,
+				});
+				objects.push(Object {
+					text: label,
+					custom: None,
+					image: None,
+					fallback: Some(galley),
+					spoiler: None,
+				});
+				continue;
+			}
+			let format = Self::format(ui, &style);
+			let mut start = 0;
+			let mut offset = 0;
+			while offset < text.len() {
+				let custom = (!style.code)
+					.then(|| crate::emoji::custom_prefix(&text[offset..]))
+					.flatten();
+				let len = custom.map_or_else(
+					|| {
+						text[offset..]
+							.graphemes(true)
+							.next()
+							.expect("remaining bounded text")
+							.len()
+					},
+					|(_, len)| len,
+				);
+				let cluster = &text[offset..offset + len];
+				let cell = if custom.is_none() && !style.code {
+					crate::emoji::lookup(cluster)
+				} else {
+					None
+				};
+				if custom.is_some() || cell.is_some() {
+					if start < offset {
+						inputs.push(crate::rtl::Span {
+							text: text[start..offset].into(),
+							format: format.clone(),
+							action,
+							object: None,
+							copy: true,
+						});
+					}
+					let fallback = custom
+						.filter(|(id, _)| !render.images.custom_image_cached(*id))
+						.map(|_| {
+							let name = cluster
+								.trim_start_matches("<a:")
+								.trim_start_matches("<:")
+								.split(':')
+								.next()
+								.unwrap_or("emoji");
+							ui.painter().layout_no_wrap(
+								format!(":{name}:"),
+								format.font_id.clone(),
+								format.color,
+							)
+						});
+					let slot_width = fallback
+						.as_ref()
+						.map_or(size, |label| label.size().x.max(size));
+					let object = objects.len();
+					objects.push(Object {
+						text: cluster.into(),
+						custom: custom.map(|(id, _)| id),
+						image: cell.and_then(|cell| {
+							atlas
+								.get_or_insert_with(|| crate::emoji::atlas(ui.ctx()))
+								.map(|atlas| crate::emoji::image_cell(atlas, cluster, cell, size))
+						}),
+						fallback,
+						spoiler: None,
+					});
+					let emoji_action = if matches!(actions[action], Action::None) {
+						let index = actions.len();
+						actions.push(Action::Emoji);
+						action_labels.push(cluster.into());
+						index
+					} else {
+						action
+					};
+					inputs.push(crate::rtl::Span {
+						text: cluster.into(),
+						format: crate::emoji::inline_format(ui, slot_width, size),
+						action: emoji_action,
+						object: Some(object),
+						copy: true,
+					});
+					start = offset + len;
+				}
+				offset += len;
+			}
+			if start < text.len() {
+				inputs.push(crate::rtl::Span {
+					text: text[start..].into(),
+					format,
+					action,
+					object: None,
+					copy: true,
+				});
+			}
+		}
+		let width = ui.available_width().max(1.0);
+		let Some(layout) = crate::rtl::layout(ui.ctx(), &inputs, width) else {
+			// The input/parser remains bounded. Do not expose hidden spans in a complexity fallback.
+			ui.label(crate::i18n::translate("message-preview-limit"));
+			return;
+		};
+		let (rect, response) = ui.allocate_exact_size(layout.size, egui::Sense::hover());
+		response.widget_info(|| {
+			egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &layout.source)
+		});
+		let mut artwork = Vec::new();
+		let mut targets: Vec<(usize, egui::Rect)> = Vec::new();
+		let mut join_target = false;
+		for (index, cell) in layout.cells.iter().enumerate() {
+			let target = cell.rect.translate(rect.min.to_vec2());
+			if !ui.is_rect_visible(target) {
+				continue;
+			}
+			let action = &actions[cell.action];
+			if let Some(object) = cell.object {
+				let object = &objects[object];
+				if let Some(region) = object.spoiler {
+					let hit = ui.put(target, egui::Button::new(&object.text));
+					render.surface.keep(&hit);
+					if hit.clicked() {
+						*render.revealed |= 1_u32 << region;
+					}
+				} else {
+					let image = object.custom.map_or_else(
+						|| object.image.clone(),
+						|id| render.images.custom_image(ui.ctx(), id, size, render.demo),
+					);
+					artwork.push(crate::select::Artwork {
+						rect: target,
+						image: image.clone(),
+						fallback: object.fallback.clone(),
+					});
+					if matches!(action, Action::Emoji) {
+						let hit = ui
+							.interact(
+								target,
+								response.id.with(("rtl-emoji", index)),
+								egui::Sense::click(),
+							)
+							.on_hover_text(&object.text);
+						hit.widget_info(|| {
+							egui::WidgetInfo::labeled(
+								egui::Role::Button,
+								ui.is_enabled(),
+								format!("Show emoji details: {}", object.text),
+							)
+						});
+						crate::emoji_details::show(ui, &hit, &object.text, image, render.guilds);
+						render.surface.through(&hit);
+					}
+				}
+			}
+			if matches!(action, Action::None | Action::Spoiler | Action::Emoji) {
+				join_target = false;
+				continue;
+			}
+			if join_target
+				&& let Some((last_action, last_rect)) =
+					targets.last_mut().filter(|(last_action, last_rect)| {
+						*last_action == cell.action
+							&& (last_rect.center().y - target.center().y).abs() < 1.0
+							&& target.left() <= last_rect.right() + 2.0
+							&& target.right() >= last_rect.left() - 2.0
+					}) {
+				let _ = last_action;
+				*last_rect = last_rect.union(target);
+			} else {
+				targets.push((cell.action, target));
+			}
+			join_target = true;
+		}
+		for (index, (action, target)) in targets.into_iter().enumerate() {
+			let label = &action_labels[action];
+			let action = &actions[action];
+			let hit = ui
+				.interact(
+					target,
+					response.id.with(("rtl-action", index)),
+					egui::Sense::click(),
+				)
+				.on_hover_cursor(egui::CursorIcon::PointingHand);
+			hit.widget_info(|| {
+				egui::WidgetInfo::labeled(
+					egui::Role::Link,
+					ui.is_enabled(),
+					match action {
+						Action::User(_) => format!("{label}, user profile"),
+						Action::Channel(_) => format!("{label}, open channel"),
+						_ => label.clone(),
+					},
+				)
+			});
+			render.surface.through(&hit);
+			match action {
+				Action::Link(link) => {
+					let url = &self.links[*link];
+					let hit = hit.on_hover_text(url);
+					hit.context_menu(|ui| copy_link(ui, url));
+					if hit.clicked() {
+						*render.opening = Some(url.clone());
+					}
+				}
+				Action::Channel(id) => {
+					if hit.clicked() {
+						*render.channel = Some(*id);
+					}
+				}
+				Action::User(id) => {
+					let user = crate::mentions::find_user(*id, render.users, render.source)
+						.cloned()
+						.unwrap_or(model::User {
+							id: *id,
+							name: format!("User {id}"),
+							avatar: None,
+							cosmetics: Default::default(),
+							webhook: false,
+							kind: Default::default(),
+							discriminator: 0,
+							username: None,
+							primary_guild: None,
+						});
+					render.profile.person_click(ui, &hit, None, &user);
+				}
+				_ => {}
+			}
+		}
+		let highlights = if render.query.is_empty() {
+			Vec::new()
+		} else {
+			let matches: Vec<_> = layout
+				.source
+				.match_indices(render.query)
+				.map(|(start, value)| start..start + value.len())
+				.collect();
+			layout
+				.cells
+				.iter()
+				.filter(|cell| {
+					let index = matches.partition_point(|range| range.end <= cell.source.start);
+					!cell.source.is_empty()
+						&& matches
+							.get(index)
+							.is_some_and(|range| range.start < cell.source.end)
+				})
+				.map(|cell| cell.rect.translate(rect.min.to_vec2()))
+				.collect()
+		};
+		render
+			.surface
+			.mapped_run(ui, &response, rect.min, layout, artwork, highlights);
+	}
 	/// One galley per run: emoji occupy fixed-width slots inside the text layout, so rows
 	/// holding artwork grow before any text on them is positioned. Separate widgets would
 	/// leave text placed earlier on the row misaligned with text placed after the emoji.
@@ -2186,7 +2797,7 @@ impl Formatted {
 	fn show_emoji(
 		spans: &[(String, Style)],
 		ui: &mut egui::Ui,
-		link: bool,
+		url: Option<&str>,
 		jumbo: bool,
 		images: &mut crate::avatars::Avatars,
 		demo: bool,
@@ -2202,7 +2813,26 @@ impl Formatted {
 			cell: Option<usize>,
 			image: Option<egui::Image<'static>>,
 		}
+		/// Like `LayoutJob::append`, but never merges into a list marker: the merged section
+		/// would carry the marker's wrap indent on to the paragraphs after the item.
+		fn append_text(job: &mut LayoutJob, text: &str, format: egui::TextFormat) {
+			if job
+				.sections
+				.last()
+				.is_some_and(|section| section.wrap_indent > 0.0)
+			{
+				let from = job.text.len();
+				job.text.push_str(text);
+				job.sections.push(egui::text::LayoutSection::new(
+					egui::text::ByteIndex(from)..egui::text::ByteIndex(job.text.len()),
+					format,
+				));
+			} else {
+				job.append(text, 0.0, format);
+			}
+		}
 		let size = crate::emoji::inline_size(ui);
+		let link = url.is_some();
 		let mut atlas = None;
 		let body = egui::TextStyle::Body.resolve(ui.style());
 		let mut job = LayoutJob::default();
@@ -2250,6 +2880,26 @@ impl Formatted {
 			let available = kept.saturating_sub(written).min(text.len());
 			written += available;
 			let text = &text[..available];
+			if style.list_marker && bidi.is_none() && !text.is_empty() {
+				// The item's wrapped rows start where its text does, as in Discord. The
+				// section that starts a paragraph sets that paragraph's wrap indent.
+				let width = ui
+					.fonts_mut(|fonts| {
+						fonts.layout_no_wrap(text.to_owned(), format.font_id.clone(), format.color)
+					})
+					.size()
+					.x;
+				let from = job.text.len();
+				job.text.push_str(text);
+				job.sections.push(egui::text::LayoutSection {
+					wrap_indent: width,
+					..egui::text::LayoutSection::new(
+						egui::text::ByteIndex(from)..egui::text::ByteIndex(job.text.len()),
+						format,
+					)
+				});
+				continue;
+			}
 			let mut start = 0;
 			let mut offset = 0;
 			while offset < text.len() {
@@ -2282,7 +2932,7 @@ impl Formatted {
 					continue;
 				}
 				if offset > start {
-					job.append(&text[start..offset], 0.0, format.clone());
+					append_text(&mut job, &text[start..offset], format.clone());
 				}
 				// One blank glyph forms an unbroken inline slot; its
 				// character is expanded to the wire text below so selection copies the original.
@@ -2297,7 +2947,7 @@ impl Formatted {
 				start = offset;
 			}
 			if start < text.len() {
-				job.append(&text[start..], 0.0, format);
+				append_text(&mut job, &text[start..], format);
 			}
 		}
 		if !query.is_empty() {
@@ -2439,6 +3089,7 @@ impl Formatted {
 			.map(|(index, rect)| crate::select::Artwork {
 				rect: *rect,
 				image: inlines[*index].image.clone(),
+				fallback: None,
 			})
 			.collect();
 		// Labels in wrapping layouts encode preceding widgets as leading space in their first
@@ -2568,11 +3219,16 @@ impl Formatted {
 				.map(|index| inlines[index].text.clone());
 			ui.data_mut(|data| data.insert_temp(menu, target));
 		}
-		if let Some(text) = ui.data(|data| data.get_temp::<Option<String>>(menu).flatten()) {
+		let emoji = ui.data(|data| data.get_temp::<Option<String>>(menu).flatten());
+		if url.is_some() || emoji.is_some() {
 			egui::Popup::context_menu(&response).id(menu).show(|ui| {
-				if ui
-					.button(crate::i18n::translate("markdown-show-emoji-copy-emoji"))
-					.clicked()
+				if let Some(url) = url {
+					copy_link(ui, url);
+				}
+				if let Some(text) = emoji
+					&& ui
+						.button(crate::i18n::translate("markdown-show-emoji-copy-emoji"))
+						.clicked()
 				{
 					ui.ctx().copy_text(text);
 					ui.close();
@@ -2677,6 +3333,7 @@ impl Formatted {
 			font_id: FontId::proportional(PREVIEW_TEXT_SIZE),
 			color: colors.mention_text,
 			background: colors.mention_bg,
+			background_corner_radius: INLINE_PLATE_RADIUS,
 			..Default::default()
 		};
 		let mut remaining: usize = 120;
@@ -3006,10 +3663,11 @@ impl Formatted {
 				// Only revealed spoilers reach the formatter.
 				colors.muted.gamma_multiply(0.15)
 			} else if style.timestamp.is_some() || style.code {
-				visuals.code_bg_color
+				visuals.code.bg_color
 			} else {
 				egui::Color32::TRANSPARENT
 			},
+			background_corner_radius: INLINE_PLATE_RADIUS,
 			italics: style.italic,
 			strikethrough: if style.strike {
 				Stroke::new(1.0, color)
@@ -3028,6 +3686,94 @@ impl Formatted {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn standard_shortcodes_expand_only_in_prose() {
+		let text = |raw: &str| {
+			super::Formatted::parse(raw)
+				.spans
+				.iter()
+				.map(|(text, _)| text.as_str())
+				.collect::<String>()
+		};
+		assert_eq!(
+			text(":flag_fi: and :flag_us:!"),
+			"\u{1f1eb}\u{1f1ee} and \u{1f1fa}\u{1f1f8}!"
+		);
+		assert_eq!(text("**:flag_fi:** bold"), "\u{1f1eb}\u{1f1ee} bold");
+		assert_eq!(text(":x: failed"), "\u{274c} failed");
+		// Adjacent shortcodes in one long word each expand, and a URL word stays literal throughout.
+		assert_eq!(text(":x::x::x:"), "\u{274c}\u{274c}\u{274c}");
+		assert_eq!(text("https://a.example/:x::x:"), "https://a.example/:x::x:");
+		assert_eq!(text("WWW.example.com/:x:"), "WWW.example.com/:x:");
+		assert_eq!(text("**WWW.example.com/:x:**"), "WWW.example.com/:x:");
+		assert_eq!(
+			text("www.example.com/?q=&amp;/:x: :flag_fi:"),
+			"www.example.com/?q=&/:x: \u{1f1eb}\u{1f1ee}"
+		);
+		assert_eq!(
+			text("**www.example.com/?q=&amp;/:x:**"),
+			"www.example.com/?q=&/:x:"
+		);
+		// Multi-byte whitespace before a shortcode must not split a UTF-8 sequence.
+		assert_eq!(text("a\u{a0}:flag_fi:"), "a\u{a0}\u{1f1eb}\u{1f1ee}");
+		for raw in [
+			"(www.example.com/:flag_fi:)",
+			"`:flag_fi:`",
+			"```\n:flag_fi:\n```",
+			"https://example.com/a:flag_fi:b",
+			"<https://example.com/:flag_fi:>",
+			"\\:flag_fi:",
+			":not_a_real_emoji_xyz:",
+			"at 10:30:15 or <t:100:R>",
+			"<:flag_axis:1412795573072822383>",
+		] {
+			assert!(
+				!text(raw).contains('\u{1f1eb}') && !text(raw).contains('\u{1f4af}'),
+				"{raw:?} expanded to {:?}",
+				text(raw)
+			);
+		}
+		// Embed field names render bold without injecting `**` around their own markdown.
+		let mut cache = super::FormatCache::default();
+		let name = cache.get_part_styled(model::Id(1), 32, "5* Rating :flag_fi:", true);
+		assert_eq!(
+			name.spans
+				.iter()
+				.map(|(text, _)| text.as_str())
+				.collect::<String>(),
+			"5* Rating \u{1f1eb}\u{1f1ee}"
+		);
+		assert!(name.spans.iter().all(|(_, style)| style.strong));
+	}
+
+	#[test]
+	fn timestamps_resolve_in_bodies_and_previews_while_code_and_escapes_stay_literal() {
+		let ctx = egui::Context::default();
+		for style in *b"tTdDfFsSR" {
+			let raw = format!("<t:0:{}>", char::from(style));
+			let formatted = super::Formatted::parse(&raw);
+			let expected = crate::local_time::discord_timestamp(0, style).unwrap();
+			let output = ctx.run_ui(Default::default(), |ui| {
+				let mut preview = egui::text::LayoutJob::default();
+				formatted.append_inline_preview(&mut preview, ui, &[], None, &[], &[]);
+				assert_eq!(preview.text, expected);
+				formatted.show(ui, &mut None);
+			});
+			assert!(output.shapes.iter().any(
+				|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
+			));
+			output.drop_without_applying_deltas();
+		}
+		for raw in ["`<t:0>`", "\\<t:0>", "<t:0:bad>"] {
+			let formatted = super::Formatted::parse(raw);
+			assert!(
+				formatted
+					.spans
+					.iter()
+					.all(|(_, style)| style.timestamp.is_none())
+			);
+		}
+	}
 	#[test]
 	fn inline_preview_truncates_long_messages_with_ellipsis() {
 		let ctx = egui::Context::default();
@@ -3563,6 +4309,8 @@ mod tests {
 
 		{
 			let mut channel = model::Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(10),
 				guild: Some(Id(20)),
 				kind: 0,
@@ -3876,6 +4624,57 @@ mod tests {
 					output.drop_without_applying_deltas();
 				}
 			}
+		}
+	}
+
+	#[test]
+	fn right_click_copies_the_link_destination_without_opening_it() {
+		let external = "https://example.com/target?value=1#section";
+		let message = "https://discord.com/channels/10/20/100";
+		for (source, label, url) in [
+			(format!("[Read more]({external})"), "Read more", external),
+			(message.to_owned(), "getting-started", message),
+		] {
+			let click = |pos, button| {
+				vec![
+					egui::Event::PointerMoved(pos),
+					egui::Event::PointerButton {
+						pos,
+						button,
+						pressed: true,
+						modifiers: egui::Modifiers::NONE,
+					},
+					egui::Event::PointerButton {
+						pos,
+						button,
+						pressed: false,
+						modifiers: egui::Modifiers::NONE,
+					},
+				]
+			};
+			let mut ui = MessageLinkTestUi::new(&source);
+			let (output, _) = ui.frame(320.0, vec![]);
+			let text = message_link_text(&output, label).expect("rendered link");
+			let link = text.pos + text.galley.rect.center().to_vec2();
+			output.drop_without_applying_deltas();
+			let (output, opening) = ui.frame(320.0, click(link, egui::PointerButton::Secondary));
+			assert!(opening.is_none());
+			assert!(output.platform_output.commands.is_empty());
+			output.drop_without_applying_deltas();
+			let (output, _) = ui.frame(320.0, vec![]);
+			let text = message_link_text(
+				&output,
+				&crate::i18n::translate("attachments-media-menu-copy-link"),
+			)
+			.expect("link context action");
+			let action = text.pos + text.galley.rect.center().to_vec2();
+			output.drop_without_applying_deltas();
+			let (output, opening) = ui.frame(320.0, click(action, egui::PointerButton::Primary));
+			assert!(opening.is_none());
+			assert!(output.platform_output.commands.iter().any(|command| {
+				matches!(command, egui::OutputCommand::CopyText(value) if value == url)
+			}));
+			output.drop_without_applying_deltas();
 		}
 	}
 
@@ -4511,6 +5310,8 @@ mod tests {
 		]
 		.into_iter()
 		.map(|(id, kind, guild)| model::Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(id),
 			kind,
 			guild,
@@ -5133,6 +5934,7 @@ mod tests {
 			webhook: false,
 			kind: Default::default(),
 			discriminator: 0,
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 		}];
@@ -5625,12 +6427,18 @@ mod tests {
 			state: &state,
 			channel,
 		};
-		let parsed = Formatted::parse(
+		let bodies = [
 			"# SYNTHETIC HEADING\n**⚠️ READ [THE SYNTHETIC GUIDE](<https://example.com/guide#anchor>) BEFORE ANY OF THE ITEMS BELOW ⚠️**\n\n[First item](https://example.com/first.zip) for sending one thing.\n[Second item](https://example.com/second.zip) for sending another thing.\n[Third item](https://example.com/third.zip) for setting a third thing.\n[Fourth item](https://example.com/fourth.zip) for setting a fourth thing.\n[Fifth item](https://example.com/fifth.zip) for setting a fifth thing.\n\n-# Synthetic footer line.",
-		);
+			// A heading whose channel chip leaves the rest of the line to wrap after it.
+			"# ⚠️ READ THE PINNED MESSAGE IN <#21> TO FIX VOICE CHAT ⚠️\n-# Don't ask for support here, thanks.\n\n### Synthetic documentation\n<https://example.com/docs>\n\n-# This is an automated sticky message.",
+		];
 		let ctx = egui::Context::default();
 		crate::design::apply(&ctx);
-		for width in (300..=640).step_by(10) {
+		for (body, width) in bodies
+			.iter()
+			.flat_map(|body| (300..=900).step_by(10).map(move |width| (body, width)))
+		{
+			let parsed = Formatted::parse(body);
 			let width = width as f32;
 			let mut images = crate::avatars::Avatars::default();
 			let mut revealed = 0;
@@ -5664,7 +6472,19 @@ mod tests {
 			);
 			let mut rects = Vec::new();
 			for shape in &output.shapes {
-				if let egui::Shape::Text(text) = &shape.shape {
+				// Chips keep an invisible copy of their wire text under the label for selection.
+				if let egui::Shape::Text(text) = &shape.shape
+					&& text.opacity_factor > 0.0
+					&& text.galley.job.sections.iter().any(|section| {
+						let color = text.override_text_color.unwrap_or(
+							if section.format.color == egui::Color32::PLACEHOLDER {
+								text.fallback_color
+							} else {
+								section.format.color
+							},
+						);
+						color.a() > 0
+					}) {
 					for row in &text.galley.rows {
 						let rect = row
 							.rect_without_leading_space()
@@ -5829,5 +6649,657 @@ mod tests {
 			}
 			output.textures_delta.clear();
 		}
+	}
+
+	#[test]
+	fn formatted_ltr_paragraphs_keep_all_native_spans_and_nested_rtl() {
+		let ctx = egui::Context::default();
+		crate::fonts::install(&ctx);
+		let body = "**Bold** plain *italic* `code` ".repeat(40);
+		let parsed = Formatted::parse(&format!("{body}\n\n> مرحبا بالعالم\n\nTail final"));
+		assert!(!parsed.limited);
+		assert!(parsed.spans.len() > 150);
+		let mut images = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 4000.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let mut surface = crate::select::Surface::new(ui, "formatted-ltr");
+				parsed.show_references(
+					ui,
+					&mut None,
+					&[],
+					None,
+					&mut profile,
+					(&[], &mut None, &[], &[]),
+					(&mut images, true, &mut 0),
+					&mut surface,
+					crate::design::MessageCardSurface::Opaque,
+				);
+				let mapped = surface.mapped_layouts();
+				assert_eq!(mapped.len(), 1);
+				assert_eq!(mapped[0].1.source, "مرحبا بالعالم");
+				surface.finish(ui);
+			},
+		);
+		let text: String = output
+			.shapes
+			.iter()
+			.filter_map(|shape| match &shape.shape {
+				egui::Shape::Text(text) => Some(text.galley.text()),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(text.matches("Bold").count(), 40);
+		assert_eq!(text.matches("italic").count(), 40);
+		assert!(text.contains("Tail final"));
+		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn rtl_channel_references_preserve_unsupported_tokens_and_native_activation() {
+		for id in [2, 3] {
+			for keyboard in [false, true] {
+				let ctx = egui::Context::default();
+				crate::fonts::install(&ctx);
+				let channels = [model::Channel {
+					user_limit: None,
+					slowmode: 0,
+					id: Id(2),
+					kind: 2,
+					guild: Some(Id(1)),
+					name: "synthetic-voice".into(),
+					last_message: None,
+					parent_id: None,
+					position: 0,
+					recipients: vec![],
+					member_list_id: None,
+					tags: None,
+					message_count: None,
+					icon: None,
+				}];
+				let parsed = Formatted::parse(&format!("مرحبا <#{id}> نهاية"));
+				let channel = std::cell::RefCell::new(None);
+				let snapshot = std::cell::RefCell::new(Vec::new());
+				let mut images = crate::avatars::Avatars::default();
+				let mut profile = crate::profiles::ProfileSession::default();
+				let mut clock = 0.0;
+				let mut frame = |events| {
+					clock += 0.02;
+					ctx.run_ui(
+						egui::RawInput {
+							screen_rect: Some(egui::Rect::from_min_size(
+								egui::Pos2::ZERO,
+								egui::vec2(600.0, 200.0),
+							)),
+							events,
+							time: Some(clock),
+							..Default::default()
+						},
+						|ui| {
+							let mut surface = crate::select::Surface::new(ui, "rtl-channel-parity");
+							parsed.show_references(
+								ui,
+								&mut None,
+								&[],
+								None,
+								&mut profile,
+								(&channels, &mut channel.borrow_mut(), &[], &[]),
+								(&mut images, true, &mut 0),
+								&mut surface,
+								crate::design::MessageCardSurface::Opaque,
+							);
+							*snapshot.borrow_mut() = surface.mapped_layouts();
+							surface.finish(ui);
+						},
+					)
+				};
+				frame(vec![]).drop_without_applying_deltas();
+				let (pos, layout) = snapshot.borrow()[0].clone();
+				let expected = if id == 2 { "<#2>" } else { "#unknown-channel" };
+				let at = layout
+					.source
+					.find(expected)
+					.expect("channel display parity");
+				let point = pos
+					+ layout
+						.cells
+						.iter()
+						.find(|cell| cell.source.contains(&at))
+						.unwrap()
+						.rect
+						.center()
+						.to_vec2();
+				if keyboard {
+					for key in [egui::Key::Tab, egui::Key::Enter] {
+						frame(vec![egui::Event::Key {
+							key,
+							physical_key: None,
+							pressed: true,
+							repeat: false,
+							modifiers: Default::default(),
+						}])
+						.drop_without_applying_deltas();
+					}
+				} else {
+					for pressed in [true, false] {
+						frame(vec![
+							egui::Event::PointerMoved(point),
+							egui::Event::PointerButton {
+								pos: point,
+								button: egui::PointerButton::Primary,
+								pressed,
+								modifiers: Default::default(),
+							},
+						])
+						.drop_without_applying_deltas();
+					}
+				}
+				assert_eq!(
+					*channel.borrow(),
+					(id == 3).then_some(Id(id)),
+					"unsupported channels are inert for pointer and keyboard activation"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn rtl_custom_fallback_queues_artwork_only_for_a_visible_run() {
+		let ctx = egui::Context::default();
+		crate::fonts::install(&ctx);
+		let parsed = Formatted::parse("مرحبا <:synthetic:90001> نهاية");
+		let mut images = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		for visible in [false, true] {
+			ctx.run_ui(egui::RawInput::default(), |ui| {
+				if !visible {
+					ui.set_clip_rect(egui::Rect::NOTHING);
+				}
+				let mut surface = crate::select::Surface::new(ui, "rtl-offscreen-custom");
+				parsed.show_search(
+					ui,
+					&mut None,
+					&[],
+					None,
+					&mut profile,
+					(&[], &mut None, &[], &[]),
+					(&mut images, false, &mut 0),
+					&mut surface,
+					"",
+					crate::design::MessageCardSurface::Opaque,
+				);
+				surface.finish(ui);
+			})
+			.drop_without_applying_deltas();
+			assert_eq!(
+				images.take_requests(),
+				if visible {
+					vec!["emoji-90001".to_string()]
+				} else {
+					Vec::new()
+				},
+				"fallback measurement cannot schedule an offscreen artwork request"
+			);
+		}
+	}
+
+	#[test]
+	fn rtl_markdown_links_emoji_and_spoilers_keep_native_actions_and_concealment() {
+		let ctx = egui::Context::default();
+		crate::fonts::install(&ctx);
+		crate::emoji::install(&ctx).unwrap();
+		let source = "مرحبا [رابط English تجريبي](https://example.com) plain_unlinked 🙂 <:synthetic:90001> ||SECRET_PRIVATE|| نهاية";
+		let parsed = Formatted::parse(source);
+		let opening = std::cell::RefCell::new(None);
+		let mut mask = 0;
+		let mut images = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let snapshot = std::cell::RefCell::new(Vec::new());
+		let mut clock = 0.0;
+		let mut frame = |events: Vec<egui::Event>| {
+			clock += 0.02;
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(400.0, 500.0),
+					)),
+					events,
+					time: Some(clock),
+					..Default::default()
+				},
+				|ui| {
+					let mut surface = crate::select::Surface::new(ui, "rtl-markdown-actions");
+					parsed.show_search(
+						ui,
+						&mut opening.borrow_mut(),
+						&[],
+						None,
+						&mut profile,
+						(&[], &mut None, &[], &[]),
+						(&mut images, true, &mut mask),
+						&mut surface,
+						"",
+						crate::design::MessageCardSurface::Opaque,
+					);
+					*snapshot.borrow_mut() = surface.mapped_layouts();
+					surface.finish(ui);
+				},
+			)
+		};
+		let output = frame(vec![]);
+		assert!(
+			output.shapes.iter().any(|shape| matches!(&shape.shape,
+			egui::Shape::Text(text) if text.galley.text() == ":synthetic:")),
+			"missing custom artwork paints its full visible name fallback"
+		);
+		output.drop_without_applying_deltas();
+		let (pos, layout) = snapshot.borrow()[0].clone();
+		assert!(layout.source.contains("<:synthetic:90001>"));
+		let custom = layout.source.find("<:synthetic:90001>").unwrap();
+		assert_eq!(
+			layout
+				.cells
+				.iter()
+				.find(|cell| cell.source.contains(&custom))
+				.unwrap()
+				.source,
+			custom..custom + "<:synthetic:90001>".len(),
+			"selection preserves the complete original wire token"
+		);
+		assert!(!layout.source.contains("SECRET_PRIVATE"));
+		for line in &layout.lines {
+			assert!(!line.galley.text().contains("SECRET_PRIVATE"));
+		}
+		let cell = layout
+			.cells
+			.iter()
+			.find(|cell| cell.source.contains(&custom))
+			.unwrap();
+		let start = pos
+			+ egui::vec2(
+				if cell.rtl {
+					cell.rect.right() - 0.1
+				} else {
+					cell.rect.left() + 0.1
+				},
+				cell.rect.center().y,
+			);
+		let end = pos
+			+ egui::vec2(
+				if cell.rtl {
+					cell.rect.left() + 0.1
+				} else {
+					cell.rect.right() - 0.1
+				},
+				cell.rect.center().y,
+			);
+		for (point, pressed) in [(start, true), (end, true), (end, false)] {
+			let mut events = vec![egui::Event::PointerMoved(point)];
+			if point == start || !pressed {
+				events.push(egui::Event::PointerButton {
+					pos: point,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: Default::default(),
+				});
+			}
+			frame(events).drop_without_applying_deltas();
+		}
+		frame(Vec::new()).drop_without_applying_deltas();
+		let output = frame(vec![egui::Event::Copy]);
+		assert!(output.platform_output.commands.iter().any(|command|
+			matches!(command, egui::OutputCommand::CopyText(value) if value == "<:synthetic:90001>")),
+			"dragging across the visible fallback copies the complete original emoji token");
+		output.drop_without_applying_deltas();
+		let plain = layout.source.find("plain_unlinked").unwrap();
+		let plain = pos
+			+ layout
+				.cells
+				.iter()
+				.find(|cell| cell.source.contains(&plain))
+				.unwrap()
+				.rect
+				.center()
+				.to_vec2();
+		for pressed in [true, false] {
+			frame(vec![
+				egui::Event::PointerMoved(plain),
+				egui::Event::PointerButton {
+					pos: plain,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: Default::default(),
+				},
+			])
+			.drop_without_applying_deltas();
+		}
+		assert!(
+			opening.borrow().is_none(),
+			"unlinked mixed-direction text never inherits a neighbouring link hit target"
+		);
+		let from = layout.source.find("رابط").unwrap();
+		let link = pos
+			+ layout
+				.cells
+				.iter()
+				.find(|cell| cell.source.contains(&from))
+				.unwrap()
+				.rect
+				.center()
+				.to_vec2();
+		for pressed in [true, false] {
+			let output = frame(vec![
+				egui::Event::PointerMoved(link),
+				egui::Event::PointerButton {
+					pos: link,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: Default::default(),
+				},
+			]);
+			assert!(
+				!output
+					.platform_output
+					.commands
+					.iter()
+					.any(|command| matches!(command, egui::OutputCommand::OpenUrl(_)))
+			);
+			if !pressed {
+				assert!(
+					output.platform_output.events.iter().any(|event| {
+						let info = event.widget_info();
+						info.role == egui::Role::Link
+							&& info
+								.label
+								.as_deref()
+								.is_some_and(|label| label.contains("رابط"))
+					}),
+					"actual link activation retains a descriptive accessibility role and label"
+				);
+			}
+			output.drop_without_applying_deltas();
+		}
+		let emoji_at = layout.source.find('🙂').unwrap();
+		let emoji = pos
+			+ layout
+				.cells
+				.iter()
+				.find(|cell| cell.source.contains(&emoji_at))
+				.unwrap()
+				.rect
+				.center()
+				.to_vec2();
+		for pressed in [true, false] {
+			frame(vec![
+				egui::Event::PointerMoved(emoji),
+				egui::Event::PointerButton {
+					pos: emoji,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: Default::default(),
+				},
+			])
+			.drop_without_applying_deltas();
+		}
+		frame(vec![]).drop_without_applying_deltas();
+		assert!(
+			egui::Popup::is_any_open(&ctx),
+			"emoji retains its native details action"
+		);
+		frame(vec![egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: Default::default(),
+		}])
+		.drop_without_applying_deltas();
+		frame(vec![]).drop_without_applying_deltas();
+		let reveal = pos
+			+ layout
+				.cells
+				.iter()
+				.find(|cell| cell.source.is_empty() && cell.object.is_some())
+				.unwrap()
+				.rect
+				.center()
+				.to_vec2();
+		for pressed in [true, false] {
+			frame(vec![
+				egui::Event::PointerMoved(reveal),
+				egui::Event::PointerButton {
+					pos: reveal,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: Default::default(),
+				},
+			])
+			.drop_without_applying_deltas();
+		}
+		frame(vec![]).drop_without_applying_deltas();
+		assert!(
+			snapshot
+				.borrow()
+				.iter()
+				.any(|(_, layout)| layout.source.contains("SECRET_PRIVATE")),
+			"explicit reveal changes only the admitted visible source"
+		);
+		// The existing external-link confirmation owns the result; no URL opens implicitly.
+		assert_eq!(opening.borrow().as_deref(), Some("https://example.com/"));
+		assert_eq!(mask, 1);
+	}
+
+	#[test]
+	fn rtl_message_jump_pill_and_mentions_keep_native_accessibility_actions() {
+		let ctx = egui::Context::default();
+		crate::fonts::install(&ctx);
+		let url = "https://discord.com/channels/1/2/3";
+		let parsed = Formatted::parse(&format!(
+			"مرحبا {url} <@42> <#2> [masked](https://example.com) ||SECRET_PRIVATE|| نهاية"
+		));
+		let channels = [model::Channel {
+			user_limit: None,
+			slowmode: 0,
+			id: Id(2),
+			kind: 0,
+			guild: Some(Id(1)),
+			name: "synthetic-text".into(),
+			last_message: None,
+			parent_id: None,
+			position: 0,
+			recipients: vec![],
+			member_list_id: None,
+			tags: None,
+			message_count: None,
+			icon: None,
+		}];
+		let users = [model::User {
+			id: Id(42),
+			name: "Synthetic Robin".into(),
+			avatar: None,
+			cosmetics: None,
+			webhook: false,
+			kind: Default::default(),
+			discriminator: 0,
+			username: None,
+			primary_guild: None,
+		}];
+		let opening = std::cell::RefCell::new(None);
+		let channel = std::cell::RefCell::new(None);
+		let profile = std::cell::RefCell::new(crate::profiles::ProfileSession::default());
+		let snapshot = std::cell::RefCell::new(Vec::new());
+		let mut images = crate::avatars::Avatars::default();
+		let mut mask = 0;
+		let mut clock = 0.0;
+		let mut frame = |events| {
+			clock += 0.02;
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(600.0, 500.0),
+					)),
+					events,
+					time: Some(clock),
+					..Default::default()
+				},
+				|ui| {
+					let mut surface = crate::select::Surface::new(ui, "rtl-jump-accessibility");
+					parsed.show_search(
+						ui,
+						&mut opening.borrow_mut(),
+						&users,
+						None,
+						&mut profile.borrow_mut(),
+						(&channels, &mut channel.borrow_mut(), &[], &[]),
+						(&mut images, true, &mut mask),
+						&mut surface,
+						"",
+						crate::design::MessageCardSurface::Opaque,
+					);
+					*snapshot.borrow_mut() = surface.mapped_layouts();
+					surface.finish(ui);
+				},
+			)
+		};
+		let output = frame(vec![]);
+		assert!(
+			output.shapes.iter().any(|shape| matches!(&shape.shape,
+			egui::Shape::Text(text) if text.galley.text() == "#synthetic-text")),
+			"the bare message link paints the native channel-labelled jump pill"
+		);
+		output.drop_without_applying_deltas();
+		let (pos, layout) = snapshot.borrow()[0].clone();
+		assert!(layout.source.contains(url));
+		assert!(layout.source.contains("masked"));
+		assert!(!layout.source.contains("SECRET_PRIVATE"));
+		for (source, expected_label) in [
+			(url, "#synthetic-text"),
+			("@Synthetic Robin", "user profile"),
+			("#synthetic-text", "open channel"),
+		] {
+			let start = layout.source.find(source).unwrap();
+			let cell = layout
+				.cells
+				.iter()
+				.find(|cell| cell.source.contains(&start))
+				.unwrap();
+			if source == url {
+				assert_eq!(cell.source, start..start + url.len());
+			}
+			let point = pos + cell.rect.center().to_vec2();
+			for pressed in [true, false] {
+				let output = frame(vec![
+					egui::Event::PointerMoved(point),
+					egui::Event::PointerButton {
+						pos: point,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: Default::default(),
+					},
+				]);
+				assert!(
+					!output
+						.platform_output
+						.commands
+						.iter()
+						.any(|command| matches!(command, egui::OutputCommand::OpenUrl(_)))
+				);
+				if !pressed {
+					assert!(
+						output.platform_output.events.iter().any(|event| {
+							let info = event.widget_info();
+							info.role == egui::Role::Link
+								&& info
+									.label
+									.as_deref()
+									.is_some_and(|label| label.contains(expected_label))
+						}),
+						"actual activation exposes a descriptive link role: {expected_label}"
+					);
+				}
+				assert!(output.platform_output.events.iter().all(|event| {
+					event
+						.widget_info()
+						.label
+						.as_deref()
+						.is_none_or(|label| !label.contains("SECRET_PRIVATE"))
+				}));
+				output.drop_without_applying_deltas();
+			}
+		}
+		assert_eq!(opening.borrow().as_deref(), Some(url));
+		assert_eq!(*channel.borrow(), Some(Id(2)));
+		assert_eq!(profile.borrow().open_user().unwrap().id, Id(42));
+	}
+
+	#[test]
+	fn rtl_search_paints_whole_native_clusters_without_highlighting_concealed_text() {
+		let ctx = egui::Context::default();
+		crate::fonts::install(&ctx);
+		let parsed = Formatted::parse("مرحبا بالعالم ||مرحبا_SECRET|| نهاية");
+		let mut images = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let mut expected = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(420.0, 400.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let mut surface = crate::select::Surface::new(ui, "rtl-search-clusters");
+				parsed.show_search(
+					ui,
+					&mut None,
+					&[],
+					None,
+					&mut profile,
+					(&[], &mut None, &[], &[]),
+					(&mut images, true, &mut 0),
+					&mut surface,
+					"مرحبا",
+					crate::design::MessageCardSurface::Opaque,
+				);
+				let (pos, layout) = surface.mapped_layouts()[0].clone();
+				assert!(!layout.source.contains("SECRET"));
+				assert_eq!(layout.source.matches("مرحبا").count(), 1);
+				let matched = layout.source.find("مرحبا").unwrap();
+				let end = matched + "مرحبا".len();
+				expected.extend(
+					layout
+						.cells
+						.iter()
+						.filter(|cell| cell.source.start < end && cell.source.end > matched)
+						.map(|cell| cell.rect.translate(pos.to_vec2())),
+				);
+				surface.finish(ui);
+			},
+		);
+		let color = egui::Color32::from_rgba_unmultiplied(200, 160, 30, 85);
+		let painted: Vec<_> = output
+			.shapes
+			.iter()
+			.filter_map(|shape| match &shape.shape {
+				egui::Shape::Rect(rect) if rect.fill == color => Some(rect.rect),
+				_ => None,
+			})
+			.collect();
+		assert!(!expected.is_empty());
+		assert_eq!(
+			painted, expected,
+			"only visible logical matches paint complete shaping-cluster rectangles"
+		);
+		output.drop_without_applying_deltas();
 	}
 }

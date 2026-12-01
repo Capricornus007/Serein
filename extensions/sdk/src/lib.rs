@@ -34,6 +34,16 @@ mod extended;
 pub use extended::*;
 mod manifest;
 pub use manifest::*;
+mod message_action;
+pub use message_action::*;
+mod interface_tweaks;
+pub use interface_tweaks::*;
+mod interface_ui;
+pub use interface_ui::*;
+mod start_screen;
+pub use start_screen::*;
+mod local_message;
+pub use local_message::*;
 
 /// Maximum serialized size of either ABI buffer, in UTF-8 bytes.
 pub const MAX_IO_BYTES: usize = 256 * 1024;
@@ -55,6 +65,11 @@ pub struct Invocation {
 	pub storage: Option<String>,
 	#[serde(default)]
 	pub values: BTreeMap<String, String>,
+	/// True when the host routed a double click on an interface row or dock item, or
+	/// Enter on the focused row or dock item; single clicks and Space leave it false.
+	/// Panel button activations leave it false.
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub double_clicked: bool,
 }
 
 /// Opt-in scheduled appearance context, preserving the original `Invocation` API.
@@ -407,6 +422,9 @@ pub struct ThemeStyle {
 	pub heading_size: Option<u8>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub button_size: Option<u8>,
+	/// Shared icon glyph size baseline in logical pixels; hit regions stay independent.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub icon_size: Option<u8>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub small_size: Option<u8>,
 	#[serde(skip_serializing_if = "Option::is_none")]

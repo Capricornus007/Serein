@@ -440,6 +440,7 @@ fn display_activity(activity: &Activity) -> model::RichActivity {
 		name: activity.name.trim().to_owned(),
 		details: text(&activity.details),
 		state: text(&activity.state),
+		large_text: assets.and_then(|assets| text(&assets.large_text)),
 		image: primary,
 		small_image,
 		ends_at: activity.timestamps.as_ref().and_then(|timestamps| {
@@ -462,6 +463,7 @@ pub fn demo_activity() -> model::RichActivity {
 		name: "osu!".into(),
 		details: Some("Playing a synthetic beatmap".into()),
 		state: Some("Solo".into()),
+		large_text: None,
 		image: None,
 		small_image: None,
 		ends_at: None,
@@ -853,16 +855,39 @@ fn choose(
 		let Some(executable) = discord_api::detectable::normalize(path) else {
 			continue;
 		};
-		let own = registered.iter().find(|game| game.executable == executable);
+		let own = registered
+			.iter()
+			.find(|game| game.executable == executable)
+			// Records from before Windows scans reported paths hold a bare image name. They
+			// rank below an exact record, so a game added again by path is not overridden by
+			// its older row. A detection among them stands only while Discord's list still
+			// agrees, so an old `gh.exe` match does not keep reporting a game.
+			.or_else(|| {
+				registered.iter().find(|game| {
+					!game.executable.contains('/')
+						&& executable.rsplit('/').next() == Some(game.executable.as_str())
+						&& game
+							.application
+							.is_none_or(|id| games.find(path).is_some_and(|(found, _)| found == id))
+				})
+			});
 		let found = match own {
 			Some(game) if game.hidden => continue,
 			// Recorded detections are registered too; only a changed name counts as renamed.
 			Some(game) => RunningGame {
 				renamed: game.application.is_none()
 					|| games.find(path).is_none_or(|(_, name)| name != game.name),
-				executable,
+				// The record's own spelling, so a bare-name record is updated, not duplicated.
+				executable: game.executable.clone(),
 				name: game.name.clone(),
-				application: game.application,
+				// A manually added game borrows Discord's application when the process or its
+				// exact title names one, so both clients show the game's artwork.
+				application: game.application.or_else(|| {
+					games
+						.find(path)
+						.map(|(id, _)| id)
+						.or_else(|| games.find_title(&game.name))
+				}),
 			},
 			None => {
 				let Some((id, name)) = games.find(path) else {
@@ -895,8 +920,12 @@ const MAX_CACHED_LIST: u64 = 8 * 1024 * 1024;
 fn list_path() -> Option<PathBuf> {
 	local_store::data_dir()
 		.ok()
-		.map(|root| root.join("detectable.json"))
+		.map(|root| root.join(LIST_FILE))
 }
+
+/// Renamed when the cached shape gains entries an older list lacks, so it refreshes at once.
+const LIST_FILE: &str = "detectable-games.json";
+const LEGACY_LIST_FILE: &str = "detectable.json";
 
 async fn detectable<A: Applications>(service: &A) -> Option<Vec<Game>> {
 	if let Some(games) = tokio::task::spawn_blocking(|| read_list(list_path()?))
@@ -924,7 +953,9 @@ fn write_list(path: Option<PathBuf>, games: &[Game]) -> Option<()> {
 	std::fs::create_dir_all(path.parent()?).ok()?;
 	let bytes = serde_json::to_vec(games).ok()?;
 	(bytes.len() as u64 <= MAX_CACHED_LIST).then_some(())?;
-	std::fs::write(&path, bytes).ok()
+	std::fs::write(&path, bytes).ok()?;
+	let _ = std::fs::remove_file(path.with_file_name(LEGACY_LIST_FILE));
+	Some(())
 }
 
 async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(u32, Vec<u8>)> {
@@ -982,6 +1013,7 @@ mod tests {
 
 	fn user() -> User {
 		User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: model::Id(1),
@@ -1435,6 +1467,35 @@ mod tests {
 				.is_none()
 		);
 		assert_eq!(display_activity(&activity).image, None);
+
+		// Bare-name records written before Windows scans reported paths: a real detection
+		// and a manual game still match, a same-named program in another directory does not.
+		let nested = Index::new(
+			&discord_api::detectable::decode(
+				br#"[{"id":"9","name":"Green Hell","executables":[{"name":"green hell/gh.exe"}]}]"#,
+			)
+			.unwrap(),
+		);
+		let legacy = [
+			own("gh.exe", "Green Hell", Some(model::Id(9)), false),
+			own("mine.exe", "My game", None, false),
+		];
+		let run = |path: &str| choose(&nested, &legacy, &[path.to_owned()], None);
+		assert!(run(r"C:\Program Files\GitHub CLI\gh.exe").is_none());
+		assert_eq!(
+			run(r"D:\Steam\steamapps\common\Green Hell\GH.exe")
+				.unwrap()
+				.executable,
+			"gh.exe"
+		);
+		assert_eq!(run(r"D:\Games\Mine.exe").unwrap().name, "My game");
+		// A game hidden under its old bare name and added again by path is shared again.
+		let readded = [
+			own("mine.exe", "My game", None, true),
+			own("d:/games/mine.exe", "Mine again", None, false),
+		];
+		let found = choose(&nested, &readded, &[r"D:\Games\Mine.exe".to_owned()], None);
+		assert_eq!(found.unwrap().name, "Mine again");
 
 		let (activity, _) = watch::channel(None);
 		let (report, _) = watch::channel(Ok(None));

@@ -168,21 +168,60 @@ pub fn loading_card(ui: &mut egui::Ui) {
 	);
 }
 
-/// Card for a file that will be uploaded with the next message. Returns `true` when the user
-/// asks to remove it.
+/// What one staged attachment card asks of the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingAction {
+	None,
+	/// Show the staged image at full size.
+	Preview,
+	/// Drop the file from the message.
+	Remove,
+	ToggleSpoiler,
+}
+
+pub(crate) fn spoiler_toggle(ui: &mut egui::Ui, size: f32, spoiler: bool) -> egui::Response {
+	icons::toggle(
+		ui,
+		Icon::EyeSlash,
+		size,
+		spoiler,
+		if spoiler {
+			"attachments-remove-spoiler"
+		} else {
+			"attachments-mark-spoiler"
+		},
+	)
+}
+
+pub(crate) fn spoiler_cover(ui: &egui::Ui, rect: Rect) {
+	let colors = design::palette(ui);
+	ui.painter().rect_filled(rect, 6, colors.base);
+	ui.painter().text(
+		rect.center(),
+		egui::Align2::CENTER_CENTER,
+		crate::i18n::translate("attachments-spoiler-label"),
+		egui::FontId::new(12.0, design::semibold_family(ui.ctx())),
+		colors.text,
+	);
+}
+
+/// Card for a file that will be uploaded with the next message.
 pub fn pending_card(
 	ui: &mut egui::Ui,
 	filename: &str,
 	bytes: u64,
 	preview: Option<&egui::TextureHandle>,
-	removable: bool,
-) -> bool {
+	editable: bool,
+	spoiler: bool,
+) -> PendingAction {
 	let colors = design::palette(ui);
 	let kind = file_kind(filename, None);
 	let (card, preview_rect) = pending_card_frame(ui);
-	match preview {
-		Some(texture) => {
-			let size = texture.size_vec2();
+	let mut action = PendingAction::None;
+	match (spoiler, preview) {
+		(true, _) => spoiler_cover(ui, preview_rect),
+		(false, Some(texture)) => {
+			let size = texture.resolution_vec2();
 			let scale = (preview_rect.width() / size.x)
 				.min(preview_rect.height() / size.y)
 				.clamp(f32::EPSILON, 1.0);
@@ -193,8 +232,21 @@ pub fn pending_card(
 					.fit_to_exact_size(fitted.size())
 					.corner_radius(4),
 			);
+			// The official client opens the whole image from its thumbnail in the tray; the pointer
+			// cursor is what says the thumbnail is clickable.
+			let response = ui
+				.interact(
+					fitted,
+					ui.scope_id().with("pending-preview"),
+					Sense::click(),
+				)
+				.on_hover_cursor(egui::CursorIcon::PointingHand);
+			response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, filename));
+			if response.clicked() {
+				action = PendingAction::Preview;
+			}
 		}
-		None => {
+		(false, None) => {
 			icons::paint(
 				ui.painter(),
 				kind.icon(),
@@ -226,8 +278,8 @@ pub fn pending_card(
 		.selectable(false),
 	);
 	let pill = Rect::from_min_size(
-		egui::pos2(card.right() - 28.0, card.top() - PENDING_OVERHANG),
-		egui::vec2(36.0, 36.0),
+		egui::pos2(card.right() - 60.0, card.top() - PENDING_OVERHANG),
+		egui::vec2(68.0, 36.0),
 	);
 	ui.painter().rect(
 		pill,
@@ -237,23 +289,129 @@ pub fn pending_card(
 		StrokeKind::Inside,
 	);
 	ui.scope_builder(
-		egui::UiBuilder::new().max_rect(pill.shrink(2.0)).layout(
-			egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-		),
+		egui::UiBuilder::new()
+			.max_rect(pill.shrink(2.0))
+			.layout(egui::Layout::left_to_right(egui::Align::Center)),
 		|ui| {
-			ui.add_enabled_ui(removable, |ui| {
-				icons::button(
+			ui.spacing_mut().item_spacing.x = 0.0;
+			ui.add_enabled_ui(editable, |ui| {
+				if spoiler_toggle(ui, 32.0, spoiler).clicked() {
+					action = PendingAction::ToggleSpoiler;
+				}
+				if icons::button(
 					ui,
 					Icon::Trash,
 					32.0,
-					&crate::i18n::translate("attachments-pending-card-remove-attachment"),
+					"attachments-pending-card-remove-attachment",
 				)
 				.clicked()
-			})
-			.inner
+				{
+					action = PendingAction::Remove;
+				}
+			});
 		},
-	)
-	.inner
+	);
+	action
+}
+
+/// Full-size look at one staged image, before it is sent. Returns `true` to close: Escape, the
+/// close control, or a click outside the picture. `image` is the tray thumbnail until the
+/// full-size decode of the file arrives; `failed` says that decode will not arrive.
+pub fn pending_viewer(
+	ctx: &egui::Context,
+	name: &str,
+	image: Option<&egui::TextureHandle>,
+	failed: bool,
+	loading: bool,
+) -> bool {
+	let size = ctx.content_rect().size().max(egui::vec2(1.0, 1.0));
+	let mut close = false;
+	let overlap = egui::Modal::new(egui::Id::unique("attachment-pending-viewer"))
+		.backdrop_color(Color32::from_black_alpha(236))
+		.frame(egui::Frame::NONE)
+		.show(ctx, |ui| {
+			ui.set_min_size(size);
+			ui.set_max_size(size);
+			*ui.visuals_mut() = egui::Visuals::dark();
+			ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+			let (full, backdrop) = ui.allocate_exact_size(size, Sense::click());
+			const TOP: f32 = 56.0;
+			let stage = Rect::from_min_max(
+				full.min + egui::vec2(24.0, TOP),
+				full.max - egui::vec2(24.0, 24.0),
+			)
+			.intersect(full);
+			if stage.is_positive()
+				&& let Some(texture) = image
+			{
+				let pixels = texture.resolution_vec2().max(egui::vec2(1.0, 1.0));
+				let scale = (stage.width() / pixels.x).min(stage.height() / pixels.y);
+				let fitted = Rect::from_center_size(stage.center(), pixels * scale.max(0.01));
+				ui.put(
+					fitted,
+					egui::Image::from_texture(texture).fit_to_exact_size(fitted.size()),
+				);
+				// The picture is not the backdrop: clicking it must not dismiss the viewer.
+				ui.interact(
+					fitted,
+					ui.scope_id().with("attachment-pending-picture"),
+					Sense::click(),
+				);
+			}
+			let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), TOP));
+			ui.put(
+				Rect::from_min_max(
+					bar.min + egui::vec2(24.0, 0.0),
+					egui::pos2(bar.right() - 72.0, bar.bottom()),
+				),
+				egui::Label::new(
+					egui::RichText::new(name)
+						.size(14.0)
+						.color(Color32::from_gray(230)),
+				)
+				.truncate()
+				.selectable(false),
+			);
+			if failed || loading {
+				// Otherwise the thumbnail passes for the full image.
+				ui.put(
+					Rect::from_min_max(
+						egui::pos2(full.left() + 24.0, full.bottom() - 24.0),
+						full.right_bottom() - egui::vec2(24.0, 0.0),
+					),
+					egui::Label::new(
+						egui::RichText::new(crate::i18n::translate(if failed {
+							"attachments-pending-viewer-full-size-unavailable"
+						} else {
+							"attachments-pending-viewer-loading"
+						}))
+						.size(13.0)
+						.color(Color32::from_gray(200)),
+					)
+					.truncate()
+					.selectable(false),
+				);
+			}
+			let mut close_clicked = false;
+			ui.scope_builder(
+				egui::UiBuilder::new()
+					.max_rect(bar.shrink2(egui::vec2(16.0, 8.0)))
+					.layout(egui::Layout::right_to_left(egui::Align::Center)),
+				|ui| {
+					close_clicked = glass_button(
+						ui,
+						Icon::Close,
+						40.0,
+						&crate::i18n::translate("attachments-pending-viewer-close"),
+					)
+					.clicked();
+				},
+			);
+			if close_clicked || backdrop.clicked() {
+				close = true;
+			}
+		});
+	close || overlap.should_close()
 }
 
 /// Discord-style row for a received file without an inline preview.
@@ -386,18 +544,24 @@ pub(crate) fn show_subset(
 									)
 								});
 								media_context_menu(&response, attachment, download, opening, demo);
-								let gif = crate::embeds::gif_for_media(
-									&attachment.media,
-									None,
-									attachment.filename.to_ascii_lowercase().ends_with(".gif")
-										|| attachment.content_type.as_deref().is_some_and(|mime| {
-											mime.split(';')
-												.next()
-												.unwrap_or(mime)
-												.trim()
-												.eq_ignore_ascii_case("image/gif")
-										}),
-								);
+								// A GIF is one by name, but a webp attachment may be a still: only its
+								// decoded frames say, so the media library answers for those.
+								let name = attachment.filename.to_ascii_lowercase();
+								let mime = attachment
+									.content_type
+									.as_deref()
+									.map(|mime| mime.split(';').next().unwrap_or(mime).trim());
+								let is_gif = name.ends_with(".gif")
+									|| mime
+										.is_some_and(|mime| mime.eq_ignore_ascii_case("image/gif"));
+								let is_webp = name.ends_with(".webp")
+									|| mime.is_some_and(|mime| {
+										mime.eq_ignore_ascii_case("image/webp")
+									});
+								let animated =
+									is_gif || (is_webp && images.media_animates(&attachment.media));
+								let gif =
+									crate::embeds::gif_for_media(&attachment.media, None, animated);
 								let star = gif.map(|gif| {
 									let favorite = download.gif_favorites.contains(&gif.url);
 									let star = crate::embeds::favorite_star(
@@ -439,7 +603,12 @@ pub(crate) fn show_subset(
 						surface.keep(&response);
 						media_context_menu(&response, attachment, download, opening, demo);
 					} else if attachment.is_audio() {
-						let response = audio.show(ui, message, attachment);
+						let response = audio.show(
+							ui,
+							message,
+							attachment,
+							crate::audio::AudioOrigin::Attachment,
+						);
 						surface.keep(&response);
 						if attachment.is_voice_message() {
 							response.context_menu(|ui| {
@@ -780,6 +949,51 @@ pub(crate) fn glass_button(
 	response.on_hover_text(label)
 }
 
+/// Dark rounded surface behind the viewer's toolbar group and its separate close control.
+fn toolbar_surface(ui: &egui::Ui, rect: Rect) {
+	ui.painter().rect(
+		rect,
+		8,
+		Color32::from_rgba_unmultiplied(17, 18, 20, 235),
+		Stroke::new(1.0, Color32::from_white_alpha(18)),
+		StrokeKind::Inside,
+	);
+}
+
+fn toolbar_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(32.0), Sense::click());
+	let enabled = ui.is_enabled();
+	let hot = enabled && (response.hovered() || response.has_focus());
+	if hot {
+		ui.painter()
+			.rect_filled(rect, 6, Color32::from_white_alpha(20));
+	}
+	icons::paint(
+		ui.painter(),
+		icon,
+		Rect::from_center_size(rect.center(), egui::Vec2::splat(20.0)),
+		if !enabled {
+			Color32::from_gray(110)
+		} else if hot {
+			Color32::WHITE
+		} else {
+			Color32::from_gray(200)
+		},
+	);
+	response.on_hover_text(label)
+}
+
+fn toolbar_menu_item(ui: &mut egui::Ui, icon: Icon, key: &str) -> egui::Response {
+	ui.add(
+		egui::Button::new((
+			icons::atom(icon, 18.0, Color32::from_gray(220)),
+			crate::i18n::translate(key),
+		))
+		.frame_when_inactive(false)
+		.min_size(egui::vec2(ui.available_width(), 32.0)),
+	)
+}
+
 fn quality_pill(ui: &egui::Ui, stage: Rect, quality: Quality) {
 	let id = egui::Id::unique("attachment-viewer-quality");
 	let state = match quality {
@@ -1031,16 +1245,19 @@ pub fn viewer(
 	demo: bool,
 ) -> Option<Id> {
 	let mut current = current;
-	if ui
-		.ctx()
-		.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
-	{
+	// Arrows, or A and D, step through the gallery. Both keys of a pair are consumed even when
+	// the first matched, so a same-frame press of the other key is not left for the next frame.
+	let pressed = |first: egui::Key, second: egui::Key| {
+		ui.ctx().input_mut(|i| {
+			let first = i.consume_key(egui::Modifiers::NONE, first);
+			let second = i.consume_key(egui::Modifiers::NONE, second);
+			first || second
+		})
+	};
+	if pressed(egui::Key::ArrowLeft, egui::Key::A) {
 		current = gallery_step(attachments, current, true)?;
 	}
-	if ui
-		.ctx()
-		.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
-	{
+	if pressed(egui::Key::ArrowRight, egui::Key::D) {
 		current = gallery_step(attachments, current, false)?;
 	}
 	let gallery: Vec<&Attachment> = attachments.iter().filter(|a| a.is_image()).collect();
@@ -1062,7 +1279,29 @@ pub fn viewer(
 	let size = ui.ctx().content_rect().size().max(egui::vec2(1.0, 1.0));
 	let mut close = false;
 	// Modal input capture prevents clicks and keys reaching the conversation. No dialog frame.
-	let overlay = egui::Modal::new(egui::Id::unique("attachment-viewer"))
+	let modal = egui::Id::unique("attachment-viewer");
+	// Cards and the full profile share the Foreground order and stay open beneath the viewer. A
+	// card raised by the click that opened the viewer asks for the top in the same frame, so the
+	// viewer claims it again for its first two frames. Only then: dialogs opened later (link
+	// confirmations, notices) and the viewer's own menus must stay above it.
+	let pass = ui.ctx().cumulative_pass_nr();
+	let opened = egui::Id::unique("attachment-viewer-opened");
+	let first = ui.ctx().data_mut(|data| {
+		let (first, last) = data.get_temp::<(u64, u64)>(opened).unwrap_or((pass, pass));
+		let first = if pass > last + 1 { pass } else { first };
+		data.insert_temp(opened, (first, pass));
+		first
+	});
+	if pass <= first + 1 {
+		ui.ctx().memory_mut(|memory| {
+			memory
+				.areas_mut()
+				.move_to_top(egui::LayerId::new(egui::Order::Foreground, modal));
+		});
+	}
+	let overlay = egui::Modal::new(modal)
+		// Pinned, not centered: a frame whose content outgrows the window must not shift it.
+		.area(egui::Modal::default_area(modal).anchor(egui::Align2::LEFT_TOP, egui::Vec2::ZERO))
 		.backdrop_color(Color32::from_black_alpha(236))
 		.frame(egui::Frame::NONE)
 		.show(ui.ctx(), |ui| {
@@ -1106,8 +1345,16 @@ pub fn viewer(
 				floor,
 				ui.ctx().pixels_per_point(),
 			);
+			// Zoomed past the fit, the image takes the whole window and only Close stays.
+			let immersive = |zoom| framing.scale(zoom) > 1.0 + 1e-3;
+			let view = |zoom| if immersive(zoom) { full } else { stage };
+			// Keeps the point under the pointer fixed while the scale and the view both change.
+			let rezoom = |pan, pointer: egui::Pos2, from, to| {
+				let (old, new) = (view(from).center(), view(to).center());
+				anchor(pan, pointer - old, framing.scale(from), framing.scale(to)) + (old - new)
+			};
 			if let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
-				&& stage.contains(pointer)
+				&& view(zoom).contains(pointer)
 			{
 				let factor = ui.input_mut(|i| {
 					let factor = (i.smooth_scroll_delta.y * 0.005).exp() * i.zoom_delta();
@@ -1115,16 +1362,18 @@ pub fn viewer(
 					factor
 				});
 				if factor != 1.0 {
-					let from = framing.scale(zoom);
-					zoom = framing.scroll(zoom, factor);
-					pan = anchor(pan, pointer - stage.center(), from, framing.scale(zoom));
+					let next = framing.scroll(zoom, factor);
+					pan = rezoom(pan, pointer, zoom, next);
+					zoom = next;
 				}
 			}
+			let immersed = immersive(zoom);
+			let shown_in = view(zoom);
 			let drawn = framing.size(zoom);
-			let limit = ((drawn - stage.size()) * 0.5).max(egui::Vec2::ZERO);
+			let limit = ((drawn - shown_in.size()) * 0.5).max(egui::Vec2::ZERO);
 			pan = pan.clamp(-limit, limit);
-			let zoomed = Rect::from_center_size(stage.center() + pan, drawn);
-			let pannable = drawn.x > stage.width() + 0.5 || drawn.y > stage.height() + 0.5;
+			let zoomed = Rect::from_center_size(shown_in.center() + pan, drawn);
+			let pannable = drawn.x > shown_in.width() + 0.5 || drawn.y > shown_in.height() + 0.5;
 			let show_hint = !pannable;
 			let quality = {
 				// Zoomed geometry must not enlarge and recenter the modal or its controls.
@@ -1132,7 +1381,7 @@ pub fn viewer(
 					egui::Layout::centered_and_justified(egui::Direction::TopDown),
 				));
 				let ui = &mut image_ui;
-				ui.set_clip_rect(stage.intersect(ui.clip_rect()));
+				ui.set_clip_rect(shown_in.intersect(ui.clip_rect()));
 				let shown = images.show_media(ui, &attachment.media, drawn, demo, Surface::Viewer);
 				let image = shown.response;
 				let next_scale = framing.scale(framing.click(zoom));
@@ -1165,13 +1414,13 @@ pub fn viewer(
 					zoom = Zoom::At(Stop::Fit);
 					pan = egui::Vec2::ZERO;
 				} else if response.clicked_by(egui::PointerButton::Primary) {
-					let from = framing.scale(zoom);
 					let next = framing.click(zoom);
 					if let Some(pointer) = response.interact_pointer_pos() {
-						pan = anchor(pan, pointer - stage.center(), from, framing.scale(next));
+						pan = rezoom(pan, pointer, zoom, next);
 					}
 					zoom = next;
-					let limit = ((framing.size(zoom) - stage.size()) * 0.5).max(egui::Vec2::ZERO);
+					let limit =
+						((framing.size(zoom) - view(zoom).size()) * 0.5).max(egui::Vec2::ZERO);
 					pan = pan.clamp(-limit, limit);
 				}
 				// Zero-ID images are local viewer metadata, not service attachments.
@@ -1182,10 +1431,20 @@ pub fn viewer(
 				}
 				shown.quality
 			};
-			quality_pill(ui, stage, quality);
-			// Top bar: position counter on the left, actions on the right.
+			quality_pill(ui, shown_in, quality);
+			let link = attachment.media.url.as_deref().and_then(external_url);
+			let details = {
+				let size = (attachment.size > 0).then(|| format_size(attachment.size));
+				match (images.media_dimensions(&attachment.media), size) {
+					(Some([width, height]), Some(size)) => format!("{width}×{height} ({size})"),
+					(Some([width, height]), None) => format!("{width}×{height}"),
+					(None, size) => size.unwrap_or_default(),
+				}
+			};
+			let mut zoom_in = false;
+			// Top bar: position counter in the middle; an action group and Close on the right.
 			let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), TOP));
-			if count > 1 {
+			if count > 1 && !immersed {
 				let pill = Rect::from_center_size(
 					egui::pos2(bar.center().x, bar.min.y + 28.0),
 					egui::vec2(60.0, 28.0),
@@ -1206,30 +1465,127 @@ pub fn viewer(
 					.layout(egui::Layout::right_to_left(egui::Align::Center)),
 				|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
-					close = glass_button(ui, Icon::Close, 40.0, "Close (Esc)").clicked();
-					let idle = !demo && !download.busy();
-					if ui
-						.add_enabled_ui(idle, |ui| {
-							glass_button(ui, Icon::Download, 40.0, "Download")
+					let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(40.0), Sense::hover());
+					toolbar_surface(ui, rect);
+					close = ui
+						.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(4.0)), |ui| {
+							toolbar_button(ui, Icon::Close, "Close (Esc)")
 						})
 						.inner
-						.on_disabled_hover_text(crate::i18n::translate_if_key(if demo {
-							"attachments-viewer-downloads-are-disabled-for-synthetic-attachments"
-						} else {
-							"attachments-viewer-a-download-is-already-active"
-						}))
-						.clicked()
-					{
-						if attachment.id == Id(0) {
-							download.embed_request = Some((attachment.media.clone(), false));
-						} else {
-							download.request = Some(attachment.clone());
-						}
+						.clicked();
+					if immersed {
+						return;
 					}
+					let buttons = if link.is_some() { 4.0 } else { 3.0 };
+					let (group, _) = ui.allocate_exact_size(
+						egui::vec2(buttons * 32.0 + 8.0, 40.0),
+						Sense::hover(),
+					);
+					toolbar_surface(ui, group);
+					ui.scope_builder(
+						egui::UiBuilder::new()
+							.max_rect(group.shrink(4.0))
+							.layout(egui::Layout::left_to_right(egui::Align::Center)),
+						|ui| {
+							ui.spacing_mut().item_spacing.x = 0.0;
+							zoom_in = toolbar_button(
+								ui,
+								Icon::Search,
+								&crate::i18n::translate("attachments-viewer-zoom-in"),
+							)
+							.clicked();
+							let idle = !demo && !download.busy();
+							if ui
+								.add_enabled_ui(idle, |ui| {
+									toolbar_button(ui, Icon::Download, "Download")
+								})
+								.inner
+								.on_disabled_hover_text(crate::i18n::translate_if_key(if demo {
+									"attachments-viewer-downloads-are-disabled-for-synthetic-attachments"
+								} else {
+									"attachments-viewer-a-download-is-already-active"
+								}))
+								.clicked()
+							{
+								if attachment.id == Id(0) {
+									download.embed_request =
+										Some((attachment.media.clone(), false));
+								} else {
+									download.request = Some(attachment.clone());
+								}
+							}
+							if let Some(target) = &link
+								&& toolbar_button(
+									ui,
+									Icon::External,
+									&crate::i18n::translate("attachments-viewer-open-in-browser"),
+								)
+								.clicked()
+							{
+								*opening = Some(target.clone());
+							}
+							let more = toolbar_button(
+								ui,
+								Icon::More,
+								&crate::i18n::translate("attachments-viewer-more"),
+							);
+							egui::Popup::menu(&more).show(|ui| {
+								ui.set_min_width(200.0);
+								if let Some(target) = &link
+									&& toolbar_menu_item(
+										ui,
+										Icon::Link,
+										"attachments-viewer-copy-media-link",
+									)
+									.clicked()
+								{
+									ui.ctx().copy_text(target.clone());
+								}
+								ui.menu_button(
+									crate::i18n::translate("attachments-viewer-view-details"),
+									|ui| {
+										ui.set_min_width(200.0);
+										for (key, value) in [
+											("attachments-viewer-filename", &attachment.filename),
+											("attachments-viewer-size", &details),
+										] {
+											if value.is_empty() {
+												continue;
+											}
+											ui.add(
+												egui::Label::new(design::semibold(
+													ui,
+													crate::i18n::translate(key),
+													14.0,
+												))
+												.selectable(false),
+											);
+											ui.label(
+												RichText::new(value)
+													.size(13.0)
+													.color(Color32::from_gray(170)),
+											);
+											ui.add_space(4.0);
+										}
+									},
+								);
+								if attachment.id != Id(0)
+									&& toolbar_menu_item(
+										ui,
+										Icon::Copy,
+										"attachments-viewer-copy-attachment-id",
+									)
+									.clicked()
+								{
+									ui.ctx().copy_text(attachment.id.to_string());
+								}
+							});
+						},
+					);
 				},
 			);
 			// Previous / next controls hug the stage edges.
-			if count > 1 {
+			if count > 1 && !immersed {
 				for (previous, center, icon, label) in [
 					(
 						true,
@@ -1256,102 +1612,49 @@ pub fn viewer(
 					);
 				}
 			}
-			let show_caption = show_hint || download.active;
-			let caption_width = zoomed.width().max(360.0).min(stage.width());
-			let caption = Rect::from_min_size(
-				egui::pos2(
-					zoomed.left().min(stage.right() - caption_width),
-					(zoomed.bottom() + 8.0).min(stage.bottom()),
-				),
-				egui::vec2(caption_width, 44.0),
-			);
-			let mut caption_ui = egui::UiBuilder::new()
-				.max_rect(caption)
-				.layout(egui::Layout::left_to_right(egui::Align::Center));
-			if !show_caption {
-				caption_ui = caption_ui.invisible();
-			}
-			ui.scope_builder(caption_ui, |ui| {
-				ui.spacing_mut().item_spacing.x = 10.0;
-				ui.add(
-					egui::Label::new(
-						design::semibold(ui, &attachment.filename, 14.0).color(Color32::WHITE),
-					)
-					.truncate()
-					.selectable(false),
+			if download.active || !download.status.is_empty() {
+				let caption = Rect::from_center_size(
+					egui::pos2(full.center().x, stage.bottom() + 30.0),
+					egui::vec2(stage.width().min(480.0), 44.0),
 				);
-				let mut meta = if attachment.size > 0 {
-					Some(format_size(attachment.size))
-				} else {
-					None
-				};
-				if let Some([width, height]) = images.media_dimensions(&attachment.media) {
-					meta = Some(match meta {
-						Some(meta) => format!("{meta} · {width}×{height}"),
-						None => format!("{width}×{height}"),
-					});
-				}
-				if let Some(meta) = meta {
-					ui.add(
-						egui::Label::new(
-							RichText::new(meta)
-								.size(13.0)
-								.color(Color32::from_gray(170)),
-						)
-						.selectable(false),
-					);
-				}
-				if let Some(target) = attachment.media.url.as_deref().and_then(external_url)
-					&& ui
-						.add(
+				ui.scope_builder(
+					egui::UiBuilder::new()
+						.max_rect(caption)
+						.layout(egui::Layout::left_to_right(egui::Align::Center)),
+					|ui| {
+						ui.spacing_mut().item_spacing.x = 10.0;
+						ui.add(
 							egui::Label::new(
-								design::medium(
-									ui,
-									crate::i18n::translate("attachments-viewer-open-in-browser"),
-									13.0,
-								)
-								.color(Color32::from_rgb(0, 168, 252)),
+								RichText::new(&download.status)
+									.size(13.0)
+									.color(Color32::from_gray(170)),
 							)
-							.sense(Sense::click())
+							.truncate()
 							.selectable(false),
-						)
-						.on_hover_cursor(egui::CursorIcon::PointingHand)
-						.clicked()
-				{
-					*opening = Some(target);
-				}
-				if download.active || !download.status.is_empty() {
-					ui.add(
-						egui::Label::new(
-							RichText::new(&download.status)
-								.size(13.0)
-								.color(Color32::from_gray(170)),
-						)
-						.truncate()
-						.selectable(false),
-					);
-					if download.active
-						&& ui
-							.add(
-								egui::Label::new(
-									design::medium(
-										ui,
-										crate::i18n::translate("attachments-viewer-cancel"),
-										13.0,
+						);
+						if download.active
+							&& ui
+								.add(
+									egui::Label::new(
+										design::medium(
+											ui,
+											crate::i18n::translate("attachments-viewer-cancel"),
+											13.0,
+										)
+										.color(Color32::from_rgb(0, 168, 252)),
 									)
-									.color(Color32::from_rgb(0, 168, 252)),
+									.sense(Sense::click())
+									.selectable(false),
 								)
-								.sense(Sense::click())
-								.selectable(false),
-							)
-							.clicked()
-					{
-						download.cancel_requested = true;
-					}
-				}
-			});
+								.clicked()
+						{
+							download.cancel_requested = true;
+						}
+					},
+				);
+			}
 			// Thumbnail strip: the whole gallery at a glance, current one highlighted.
-			if count > 1 {
+			if count > 1 && !immersed {
 				const THUMB: f32 = 48.0;
 				const GAP: f32 = 8.0;
 				let strip_width = count as f32 * THUMB + (count - 1) as f32 * GAP;
@@ -1402,7 +1705,17 @@ pub fn viewer(
 				);
 			}
 			if backdrop.clicked() {
-				close = true;
+				if immersed {
+					zoom = Zoom::At(Stop::Fit);
+					pan = egui::Vec2::ZERO;
+				} else {
+					close = true;
+				}
+			}
+			if zoom_in {
+				let next = framing.click(zoom);
+				pan = rezoom(pan, shown_in.center(), zoom, next);
+				zoom = next;
 			}
 		});
 	let result = (!close && !overlay.should_close()).then_some(current);
@@ -1453,6 +1766,133 @@ pub fn estimated_height(attachments: &[Attachment], width: f32) -> f32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_staged_image_opens_full_size_from_its_thumbnail_only() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let texture = ctx.load_texture(
+			"attachments-pending-test",
+			egui::ColorImage::filled([108, 108], Color32::WHITE),
+			egui::TextureOptions::LINEAR,
+		);
+		let press = |thumbnail: bool, spoiler: bool, pos: egui::Pos2| {
+			let mut action = PendingAction::None;
+			for events in [
+				vec![],
+				vec![
+					egui::Event::PointerMoved(pos),
+					egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed: true,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+				vec![egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				}],
+			] {
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(188.0, 200.0),
+						)),
+						events,
+						..Default::default()
+					},
+					|ui| {
+						action = pending_card(
+							ui,
+							"synthetic-image.png",
+							512,
+							thumbnail.then_some(&texture),
+							true,
+							spoiler,
+						);
+					},
+				);
+				output.drop_without_applying_deltas();
+			}
+			action
+		};
+		// The preview area of an image card opens it; the file name below does not.
+		assert_eq!(
+			press(true, false, egui::pos2(88.0, 62.0)),
+			PendingAction::Preview
+		);
+		assert_eq!(
+			press(true, false, egui::pos2(88.0, 150.0)),
+			PendingAction::None
+		);
+		assert_eq!(
+			press(true, false, egui::pos2(20.0, 62.0)),
+			PendingAction::None
+		);
+		assert_eq!(
+			press(true, false, egui::pos2(166.0, 18.0)),
+			PendingAction::Remove
+		);
+		assert_eq!(
+			press(true, false, egui::pos2(134.0, 18.0)),
+			PendingAction::ToggleSpoiler
+		);
+		assert_eq!(
+			press(true, true, egui::pos2(134.0, 18.0)),
+			PendingAction::ToggleSpoiler
+		);
+		assert_eq!(
+			press(true, true, egui::pos2(88.0, 62.0)),
+			PendingAction::None
+		);
+		// A file without a thumbnail has nothing to open.
+		assert_eq!(
+			press(false, false, egui::pos2(88.0, 62.0)),
+			PendingAction::None
+		);
+		// Pointing at the thumbnail is what tells the user it can be clicked.
+		let cursor_at = |thumbnail: bool, pos: egui::Pos2| {
+			let spoiler = false;
+			let mut icon = egui::CursorIcon::Default;
+			for events in [vec![], vec![egui::Event::PointerMoved(pos)]] {
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(188.0, 200.0),
+						)),
+						events,
+						..Default::default()
+					},
+					|ui| {
+						pending_card(
+							ui,
+							"synthetic-image.png",
+							512,
+							thumbnail.then_some(&texture),
+							true,
+							spoiler,
+						);
+					},
+				);
+				icon = output.platform_output.cursor_icon;
+				output.drop_without_applying_deltas();
+			}
+			icon
+		};
+		assert_eq!(
+			cursor_at(true, egui::pos2(88.0, 62.0)),
+			egui::CursorIcon::PointingHand
+		);
+		assert_eq!(
+			cursor_at(true, egui::pos2(88.0, 150.0)),
+			egui::CursorIcon::Default
+		);
+	}
 
 	#[test]
 	fn image_gallery_wraps_without_filenames_and_opens_each_attachment() {
@@ -1663,6 +2103,10 @@ mod tests {
 		let [down, up] = click(center);
 		frame(vec![down], Id(10));
 		assert_eq!(frame(vec![up], Id(10)), Some(Id(10)));
+		// That click zoomed in and hid the gallery controls; a second one returns to the fit.
+		let [down, up] = click(center);
+		frame(vec![down], Id(10));
+		assert_eq!(frame(vec![up], Id(10)), Some(Id(10)));
 		// The next control sits on the right edge at the stage's vertical center (top bar 56,
 		// thumbnail strip 116) and advances the gallery instead of closing.
 		let next = egui::pos2(
@@ -1735,6 +2179,7 @@ mod tests {
 				webhook: false,
 				kind: Default::default(),
 				discriminator: 0,
+				username: None,
 				primary_guild: None,
 				cosmetics: None,
 			},
@@ -1754,6 +2199,7 @@ mod tests {
 			reply_deleted: false,
 			interaction: None,
 			forwarded: false,
+			forward_origin: None,
 			unsupported: false,
 			extra_content: Default::default(),
 			components: vec![],

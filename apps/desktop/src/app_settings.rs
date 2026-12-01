@@ -1,6 +1,6 @@
 use local_store::AppPreferences;
 
-pub const MIN_WINDOW_SIZE: [u32; 2] = [760, 520];
+pub const MIN_WINDOW_SIZE: [u32; 2] = [600, 520];
 pub const DEFAULT_WINDOW_SIZE: [u32; 2] = [1120, 760];
 
 #[derive(Default)]
@@ -52,14 +52,22 @@ impl Settings {
 			update_nightly: ui.updates.nightly,
 			notification_options: ui.notification_options,
 			show_hidden_channels: ui.show_hidden_channels,
+			text_sizes: ui.text_sizes,
 			hide_nitro_emojis: ui.hide_nitro_emojis,
 			convert_emoticons: ui.convert_emoticons,
+			hide_blocked_messages: ui.hide_blocked_messages,
+			hide_ignored_messages: ui.hide_ignored_messages,
+			hide_chat_server_tags: ui.hide_chat_server_tags,
 			preload_on_hover: ui.preload_on_hover,
 			auto_idle: ui.auto_idle,
 			hide_title_bar: ui.hide_title_bar,
 			message_requests_collapsed: ui.message_requests_collapsed,
 			hide_window_decorations: ui.hide_window_decorations,
+			custom_title_bar: ui.custom_title_bar,
 			gpu_preference: ui.gpu_preference,
+			graphics_api: ui.graphics_api,
+			steady_refresh_rate: ui.steady_refresh_rate,
+			steady_refresh_prompted: ui.steady_refresh_prompted,
 			primary_color: ui.primary_color,
 			transparency_blur: ui.transparency_blur,
 			transparency: ui.transparency,
@@ -68,6 +76,7 @@ impl Settings {
 				!= model::voice_settings::NoiseSuppression::Off,
 			voice_processing: Some(ui.voice_processing),
 			voice_push_to_talk: ui.voice_push_to_talk,
+			confirm_call_switch: !ui.skip_call_switch_confirmation,
 			voice_muted: ui.voice_muted,
 			voice_deafened: ui.voice_deafened,
 			voice_input: ui.voice_input.clone(),
@@ -81,8 +90,8 @@ impl Settings {
 			cosmetics: ui.cosmetics,
 			image_cache: ui.image_cache,
 			time_format: ui.time_format,
-			plaintext_login: ui.plaintext_login,
 			diagnostics_log: ui.diagnostics_log,
+			setup_done: !ui.setup_pending,
 		};
 		if value != self.current {
 			self.state.touched = true;
@@ -103,14 +112,23 @@ impl Settings {
 		ui.updates.nightly = value.update_nightly;
 		ui.notification_options = value.notification_options;
 		ui.show_hidden_channels = value.show_hidden_channels;
+		ui.text_sizes = value.text_sizes;
 		ui.hide_nitro_emojis = value.hide_nitro_emojis;
 		ui.convert_emoticons = value.convert_emoticons;
+		ui.hide_blocked_messages = value.hide_blocked_messages;
+		ui.hide_ignored_messages = value.hide_ignored_messages;
+		ui.hide_chat_server_tags = value.hide_chat_server_tags;
 		ui.preload_on_hover = value.preload_on_hover;
 		ui.auto_idle = value.auto_idle;
 		ui.hide_title_bar = value.hide_title_bar;
 		ui.message_requests_collapsed = value.message_requests_collapsed;
 		ui.hide_window_decorations = value.hide_window_decorations;
+		ui.custom_title_bar = value.custom_title_bar;
 		ui.gpu_preference = value.gpu_preference;
+		ui.graphics_api = value.graphics_api;
+		ui.steady_refresh_rate = value.steady_refresh_rate;
+		// Like setup below: unreadable preferences must not ask again on every launch.
+		ui.steady_refresh_prompted = !self.loaded || value.steady_refresh_prompted;
 		ui.primary_color = value.primary_color;
 		ui.transparency_blur = value.transparency_blur;
 		ui.transparency = value.transparency;
@@ -119,6 +137,7 @@ impl Settings {
 			model::voice_settings::VoiceProcessing::from_legacy(value.voice_noise_suppression)
 		});
 		ui.voice_push_to_talk = value.voice_push_to_talk;
+		ui.skip_call_switch_confirmation = !value.confirm_call_switch;
 		ui.voice_muted = value.voice_muted;
 		ui.voice_deafened = value.voice_deafened;
 		ui.voice_input.clone_from(&value.voice_input);
@@ -132,8 +151,9 @@ impl Settings {
 		ui.cosmetics = value.cosmetics;
 		ui.image_cache = value.image_cache;
 		ui.time_format = value.time_format;
-		ui.plaintext_login = value.plaintext_login;
 		ui.diagnostics_log = value.diagnostics_log;
+		// Unreadable preferences fall back to defaults; never nag with setup on every launch.
+		ui.setup_pending = self.loaded && !value.setup_done;
 		ui::local_time::set_format(ui.time_format, ui.language);
 	}
 }
@@ -243,6 +263,7 @@ pub fn maximize_after_show(window: &winit::window::Window) -> bool {
 pub fn update_window_minimum(
 	window: &winit::window::Window,
 	monitor: &winit::monitor::MonitorHandle,
+	applied: &mut Option<winit::dpi::PhysicalSize<u32>>,
 ) {
 	let available = monitor.size();
 	if available.width == 0 || available.height == 0 {
@@ -250,14 +271,258 @@ pub fn update_window_minimum(
 	}
 	let inner = window.inner_size();
 	let outer = window.outer_size();
-	window.set_min_inner_size(Some(window_minimum(
+	let minimum = window_minimum(
 		available,
 		[
 			outer.width.saturating_sub(inner.width),
 			outer.height.saturating_sub(inner.height),
 		],
 		monitor.scale_factor(),
-	)));
+	);
+	// Windows applies a minimum synchronously and invalidates the whole window, so a redundant
+	// call forces a frame; this runs whenever the window rectangle changes, including a drag.
+	if *applied == Some(minimum) {
+		return;
+	}
+	window.set_min_inner_size(Some(minimum));
+	*applied = Some(minimum);
+}
+
+/// The user's own window placement while a plugin sizes the window: a start screen's `window`
+/// while that screen shows, otherwise the shown interface layout's `size`.
+#[derive(Default)]
+pub struct PluginWindowSize {
+	/// The placement from before the first plugin size took over.
+	normal: Option<Placement>,
+	/// The plugin size last applied, in logical pixels.
+	applied: Option<winit::dpi::LogicalSize<u32>>,
+	/// The monitor size and window scale that size was clamped and centred for; a
+	/// different display invalidates `applied` so an unchanged request re-applies.
+	display: (Option<winit::dpi::PhysicalSize<u32>>, f64),
+}
+
+#[derive(Clone, Copy)]
+struct Placement {
+	/// The user's own normal size; absent when none was ever saved, so restore only
+	/// re-maximizes.
+	size: Option<winit::dpi::PhysicalSize<u32>>,
+	position: Option<winit::dpi::PhysicalPosition<i32>>,
+	maximized: bool,
+}
+
+impl PluginWindowSize {
+	/// Whether a plugin sizes the window: its placement is not saved and the usual minimum
+	/// size waits until the user's own placement returns.
+	pub fn active(&self) -> bool {
+		self.normal.is_some()
+	}
+
+	/// Gives the window the logical size a plugin asks for, clamped to its monitor and
+	/// centered there, again whenever the request changes or the monitor size or scale it
+	/// was clamped for does. The user's own size, position and maximized state are kept
+	/// from when the first request takes over and restored once none asks. A minimized
+	/// window defers takeover until it is restored, and a maximized one never records the
+	/// maximized geometry as the user's own: the saved normal placement is restored
+	/// instead, and without one restore just re-maximizes.
+	pub fn sync(
+		&mut self,
+		window: &winit::window::Window,
+		requested: Option<winit::dpi::LogicalSize<u32>>,
+		minimum: &mut Option<winit::dpi::PhysicalSize<u32>>,
+		saved: Option<local_store::WindowGeometry>,
+	) {
+		let Some(requested) = requested else {
+			self.applied = None;
+			self.display = (None, 0.0);
+			let Some(normal) = self.normal.take() else {
+				return;
+			};
+			window.set_min_inner_size(None::<winit::dpi::PhysicalSize<u32>>);
+			// The user may have maximized the plugin-sized window; their own placement decides.
+			if window.is_maximized() && !normal.maximized {
+				window.set_maximized(false);
+			}
+			if let Some(size) = normal.size {
+				let _ = window.request_inner_size(size);
+			}
+			if let Some(position) = normal.position {
+				window.set_outer_position(position);
+			}
+			// Maximize after placing the normal geometry, which moving a maximized window resets.
+			if normal.maximized {
+				window.set_maximized(true);
+			}
+			*minimum = None;
+			if let Some(monitor) = window.current_monitor() {
+				update_window_minimum(window, &monitor, minimum);
+			}
+			return;
+		};
+		let monitor = window.current_monitor().filter(|monitor| {
+			let available = monitor.size();
+			available.width > 0 && available.height > 0
+		});
+		// A monitor size or scale change invalidates the applied size, so the clamp,
+		// minimum and centring below re-run for an unchanged request on the new display.
+		let display = (
+			monitor.as_ref().map(|monitor| monitor.size()),
+			window.scale_factor(),
+		);
+		if self.applied == Some(requested) && self.display != display {
+			self.applied = None;
+		}
+		if self.applied == Some(requested) {
+			return;
+		}
+		if window.is_minimized() == Some(true) {
+			// Geometry measured while minimized is unusable; take over once restored.
+			self.applied = None;
+			return;
+		}
+		self.applied = Some(requested);
+		self.display = display;
+		if self.normal.is_none() {
+			let (size, position) = if window.is_maximized() {
+				// Never capture geometry measured while maximized: the saved placement is
+				// the user's own normal one; without it restore just re-maximizes.
+				let scale = window.scale_factor();
+				let size = saved
+					.filter(|geometry| geometry.is_valid())
+					.map(|geometry| {
+						winit::dpi::LogicalSize::new(geometry.size[0], geometry.size[1])
+							.to_physical::<u32>(scale)
+					});
+				let position = saved
+					.filter(|geometry| geometry.is_valid())
+					.and_then(|geometry| {
+						geometry
+							.position
+							.map(|[x, y]| winit::dpi::PhysicalPosition::new(x, y))
+					});
+				(size, position)
+			} else {
+				(Some(window.inner_size()), window.outer_position().ok())
+			};
+			self.normal = Some(Placement {
+				size,
+				position,
+				maximized: window.is_maximized(),
+			});
+		}
+		if window.is_maximized() {
+			window.set_maximized(false);
+		}
+		let (inner, outer) = (window.inner_size(), window.outer_size());
+		let frame = [
+			outer.width.saturating_sub(inner.width),
+			outer.height.saturating_sub(inner.height),
+		];
+		let mut size = requested.to_physical::<u32>(window.scale_factor());
+		if let Some(monitor) = &monitor {
+			let available = monitor.size();
+			size.width = size
+				.width
+				.min(available.width.saturating_sub(frame[0]).max(1));
+			size.height = size
+				.height
+				.min(available.height.saturating_sub(frame[1]).max(1));
+		}
+		window.set_min_inner_size(Some(size));
+		let _ = window.request_inner_size(size);
+		if let Some(monitor) = monitor
+			&& window.outer_position().is_ok()
+		{
+			let (origin, available) = (monitor.position(), monitor.size());
+			let width = size.width.saturating_add(frame[0]);
+			let height = size.height.saturating_add(frame[1]);
+			window.set_outer_position(winit::dpi::PhysicalPosition::new(
+				origin.x + (available.width.saturating_sub(width) / 2) as i32,
+				origin.y + (available.height.saturating_sub(height) / 2) as i32,
+			));
+		}
+	}
+}
+
+/// A placement must stay put this long before it is saved; a drag samples a new one per frame.
+pub const GEOMETRY_REST_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observation {
+	/// The saved placement already matches the sample.
+	Saved,
+	/// The placement has not yet stayed unchanged for the rest interval.
+	Pending,
+	/// The placement stayed unchanged for the rest interval and can be saved.
+	Commit,
+}
+
+/// Saves a window placement only after a full interval without a sampled change.
+#[derive(Default)]
+pub struct GeometryRest {
+	pending: Option<(local_store::WindowGeometry, std::time::Instant)>,
+	/// When a frame should sample the pending placement again, as of this frame's observation.
+	/// [`Self::begin_frame`] clears it, so a frame that samples nothing cannot re-arm it.
+	wake: Option<std::time::Duration>,
+}
+
+impl GeometryRest {
+	/// Starts a frame's sampling: only an observation in this frame schedules the next wake.
+	pub fn begin_frame(&mut self) {
+		self.wake = None;
+	}
+	/// Observe placement at a monotonic time; early frames do not shorten the rest interval.
+	pub fn observe(
+		&mut self,
+		sampled: local_store::WindowGeometry,
+		saved: Option<local_store::WindowGeometry>,
+		now: std::time::Instant,
+	) -> Observation {
+		self.wake = None;
+		if saved == Some(sampled) {
+			self.pending = None;
+			return Observation::Saved;
+		}
+		if let Some((pending, changed_at)) = self.pending
+			&& pending == sampled
+		{
+			let rested = now.saturating_duration_since(changed_at);
+			if rested < GEOMETRY_REST_DELAY {
+				self.wake = Some(GEOMETRY_REST_DELAY - rested);
+				return Observation::Pending;
+			}
+			self.pending = None;
+			return Observation::Commit;
+		}
+		self.pending = Some((sampled, now));
+		self.wake = Some(GEOMETRY_REST_DELAY);
+		Observation::Pending
+	}
+	/// How long until a frame should sample the pending placement again. Every pass of the
+	/// observing frame may request it, since a discarded pass's request is ignored.
+	pub fn wake(&self) -> Option<std::time::Duration> {
+		self.wake
+	}
+	/// Keep the latest normal placement when a maximize event interrupts its rest interval.
+	pub fn maximized_geometry(
+		&self,
+		saved: Option<local_store::WindowGeometry>,
+	) -> local_store::WindowGeometry {
+		let normal = self.pending.map(|(geometry, _)| geometry).or(saved);
+		local_store::WindowGeometry {
+			maximized: true,
+			..normal.unwrap_or(local_store::WindowGeometry {
+				size: DEFAULT_WINDOW_SIZE,
+				position: None,
+				maximized: true,
+			})
+		}
+	}
+
+	/// The last sample, for a window that closes or hides before it could rest.
+	pub fn take_pending(&mut self) -> Option<local_store::WindowGeometry> {
+		self.wake = None;
+		self.pending.take().map(|(geometry, _)| geometry)
+	}
 }
 
 fn window_minimum(
@@ -316,8 +581,8 @@ pub fn debug_window_geometry_check() {
 		([0, 0], MIN_WINDOW_SIZE)
 	);
 	assert_eq!(
-		fit_window_geometry([0, 0], [229, 70], [0, 0], [640, 480], MIN_WINDOW_SIZE),
-		([0, 0], [640, 480])
+		fit_window_geometry([0, 0], [229, 70], [0, 0], [560, 480], MIN_WINDOW_SIZE),
+		([0, 0], [560, 480])
 	);
 	let mut random = [0_u8; 16];
 	getrandom::fill(&mut random).unwrap();
@@ -407,6 +672,8 @@ mod tests {
 		ui.blur = defaults.blur;
 		ui.preload_on_hover = defaults.preload_on_hover;
 		ui.auto_idle = defaults.auto_idle;
+		ui.custom_title_bar = defaults.custom_title_bar;
+		ui.setup_pending = !defaults.setup_done;
 		settings.observe(&ui);
 		assert!(
 			!settings.state.touched,
@@ -416,13 +683,22 @@ mod tests {
 
 		settings.current.language = Some("cs".into());
 		settings.current.notification_options.current_channel = true;
+		settings.current.graphics_api = model::GraphicsApi::OpenGl;
 		settings.loaded = true;
 		settings.apply(&mut ui);
+		ui.native_title_bar_required = true;
 		settings.observe(&ui);
 		assert_eq!(ui.language, ui::i18n::Language::Czech);
 		assert!(ui.notification_options.current_channel);
+		assert_eq!(ui.graphics_api, model::GraphicsApi::OpenGl);
+		assert!(!ui.hide_title_bar);
+		assert!(!settings.current.hide_title_bar);
 		assert!(!settings.state.touched);
 		assert!(!settings.state.dirty);
+		ui.graphics_api = model::GraphicsApi::Vulkan;
+		settings.observe(&ui);
+		assert_eq!(settings.current.graphics_api, model::GraphicsApi::Vulkan);
+		assert!(settings.state.dirty);
 	}
 
 	#[test]
@@ -445,6 +721,27 @@ mod tests {
 	}
 
 	#[test]
+	fn blocked_and_ignored_filter_restores_and_tracks_user_changes() {
+		let mut settings = Settings {
+			loaded: true,
+			..Default::default()
+		};
+		settings.current.hide_blocked_messages = true;
+		settings.current.hide_ignored_messages = true;
+		let mut ui = ui::MessagingUi::default();
+		settings.apply(&mut ui);
+		assert!(ui.hide_blocked_messages && ui.hide_ignored_messages);
+		settings.observe(&ui);
+		assert!(!settings.state.dirty);
+
+		ui.hide_ignored_messages = false;
+		settings.observe(&ui);
+		assert!(settings.current.hide_blocked_messages);
+		assert!(!settings.current.hide_ignored_messages);
+		assert!(settings.state.dirty);
+	}
+
+	#[test]
 	fn legacy_preferences_without_voice_settings_keep_suppression_disabled() {
 		let current: AppPreferences = serde_json::from_str("{}").unwrap();
 		assert!(!current.voice_noise_suppression);
@@ -459,5 +756,75 @@ mod tests {
 			ui.voice_processing.effective().suppression,
 			model::voice_settings::NoiseSuppression::Off
 		);
+	}
+
+	#[test]
+	fn window_geometry_is_saved_only_after_it_rests() {
+		let mut rest = GeometryRest::default();
+		let now = std::time::Instant::now();
+		let placed = local_store::WindowGeometry {
+			size: [1120, 760],
+			position: Some([100, 100]),
+			maximized: false,
+		};
+		let mut moving = placed;
+		for step in 0..8 {
+			moving.position = Some([100 + step * 7, 100]);
+			assert_eq!(rest.observe(moving, None, now), Observation::Pending);
+		}
+		assert_eq!(rest.observe(placed, Some(placed), now), Observation::Saved);
+		assert_eq!(rest.take_pending(), None);
+
+		assert_eq!(rest.observe(placed, None, now), Observation::Pending);
+		assert_eq!(
+			rest.observe(placed, None, now + GEOMETRY_REST_DELAY / 2),
+			Observation::Pending
+		);
+		// Every pass of the observing frame may request the wake, so a discarded pass keeps it;
+		// the next frame that samples nothing drops it.
+		assert_eq!(rest.wake(), Some(GEOMETRY_REST_DELAY / 2));
+		assert_eq!(rest.wake(), Some(GEOMETRY_REST_DELAY / 2));
+		rest.begin_frame();
+		assert_eq!(rest.wake(), None);
+		assert_eq!(
+			rest.observe(moving, None, now + GEOMETRY_REST_DELAY / 2),
+			Observation::Pending
+		);
+		assert_eq!(
+			rest.observe(moving, None, now + GEOMETRY_REST_DELAY),
+			Observation::Pending
+		);
+		// A change restarts the interval, so the wake moves with it.
+		assert_eq!(rest.wake(), Some(GEOMETRY_REST_DELAY / 2));
+		assert_eq!(
+			rest.observe(moving, None, now + GEOMETRY_REST_DELAY * 2),
+			Observation::Commit
+		);
+		assert_eq!(rest.wake(), None);
+		assert_eq!(rest.observe(placed, Some(placed), now), Observation::Saved);
+		assert_eq!(rest.take_pending(), None);
+
+		assert_eq!(rest.observe(moving, None, now), Observation::Pending);
+		let maximized = rest.maximized_geometry(Some(placed));
+		assert_eq!(
+			maximized,
+			local_store::WindowGeometry {
+				maximized: true,
+				..moving
+			}
+		);
+		assert_eq!(
+			rest.observe(maximized, Some(placed), now),
+			Observation::Pending
+		);
+		assert_eq!(rest.maximized_geometry(Some(placed)), maximized);
+		assert_eq!(
+			rest.observe(maximized, Some(placed), now + GEOMETRY_REST_DELAY),
+			Observation::Commit
+		);
+		assert_eq!(rest.take_pending(), None);
+		assert_eq!(rest.observe(moving, None, now), Observation::Pending);
+		assert_eq!(rest.take_pending(), Some(moving));
+		assert_eq!(rest.take_pending(), None);
 	}
 }

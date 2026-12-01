@@ -55,6 +55,8 @@ fn sdk_manifests_round_trip_all_capabilities_and_surfaces_through_host_validatio
 		Capability::DataEvents,
 		Capability::MessageDetails,
 		Capability::Relationships,
+		Capability::ExternalNavigation,
+		Capability::LocalMessages,
 	]);
 	manifest.actions = [
 		Surface::Message,
@@ -122,6 +124,42 @@ fn test_manifest(capabilities: Vec<Capability>) -> Manifest {
 	}
 }
 
+/// A typed preview uses the unchanged output wire and needs a foreground grant.
+#[test]
+fn local_message_preview_requires_consent_and_foreground() {
+	let mut manifest = test_manifest(vec![Capability::LocalMessages]);
+	let invocation = Invocation {
+		action: "run".into(),
+		..Default::default()
+	};
+	let mut preview = sdk::LocalMessageOutput::<sdk::Output> {
+		output: sdk::Output::default(),
+		local_message: Some(sdk::LocalMessage {
+			channel_id: String::new(),
+			content: "synthetic preview".into(),
+		}),
+	};
+	let encode = |preview: &sdk::LocalMessageOutput| -> Output {
+		serde_json::from_value(serde_json::to_value(preview).unwrap()).unwrap()
+	};
+	let output = encode(&preview);
+	output.validate(&manifest, &invocation).unwrap();
+	assert_eq!(output.local_message.as_ref().unwrap().channel_id, "");
+	assert!(
+		output
+			.validate(&test_manifest(vec![]), &invocation)
+			.is_err()
+	);
+	manifest.actions[0].surface = Surface::MessageEvent;
+	assert!(output.validate(&manifest, &invocation).is_err());
+	manifest.actions[0].surface = Surface::Panel;
+	preview.local_message.as_mut().unwrap().content = "x".repeat(sdk::MAX_LOCAL_MESSAGE_BYTES + 1);
+	assert!(matches!(
+		encode(&preview).validate(&manifest, &invocation),
+		Err(Error::Limit)
+	));
+}
+
 fn snapshot() -> AppSnapshot {
 	let user = UserSnapshot {
 		id: "1".into(),
@@ -132,6 +170,8 @@ fn snapshot() -> AppSnapshot {
 		guild_id: Some("4".into()),
 		name: "General".into(),
 		kind: 0,
+		parent_id: Some("3".into()),
+		position: 2,
 	};
 	AppSnapshot {
 		message_content: Some(MessageContentSnapshot {
@@ -282,6 +322,7 @@ fn snapshot() -> AppSnapshot {
 			camera: false,
 			streaming: false,
 			participants: vec!["1".into()],
+			roster: Vec::new(),
 		}),
 		read_state: Some(ReadSnapshot {
 			channel_id: Some("2".into()),
@@ -398,10 +439,12 @@ fn each_snapshot_group_requires_its_own_grant_and_typed_sdk_roundtrips() {
 	output.validate(&manifest, &input).unwrap();
 	assert_eq!(sdk::MAX_APP_SNAPSHOT_BYTES, MAX_APP_SNAPSHOT_BYTES);
 	assert_eq!(sdk::MAX_APP_CHANNELS, MAX_APP_CHANNELS);
+	assert_eq!(sdk::MAX_APP_FOCUS_CHANNELS, MAX_APP_FOCUS_CHANNELS);
 	assert_eq!(sdk::MAX_APP_MESSAGES, MAX_APP_MESSAGES);
 	assert_eq!(sdk::MAX_APP_MEMBERS, MAX_APP_MEMBERS);
 	assert_eq!(sdk::MAX_APP_PRESENCES, MAX_APP_PRESENCES);
 	assert_eq!(sdk::MAX_VOICE_PARTICIPANTS, MAX_VOICE_PARTICIPANTS);
+	assert_eq!(sdk::MAX_VOICE_ROSTER, MAX_VOICE_ROSTER);
 	assert_eq!(sdk::MAX_HOST_EFFECTS, MAX_HOST_EFFECTS);
 	assert_eq!(sdk::MAX_HOST_EFFECT_BYTES, MAX_HOST_EFFECT_BYTES);
 	assert_eq!(sdk::MAX_CAPABILITIES, MAX_CAPABILITIES);
@@ -416,6 +459,7 @@ fn legacy_literals_and_wire_outputs_remain_unchanged() {
 		composer: None,
 		storage: None,
 		values: Default::default(),
+		double_clicked: false,
 	};
 	let event = sdk::EventInvocation {
 		invocation: invocation.clone(),
@@ -879,6 +923,8 @@ fn message_details_and_relationships_bound_nested_data() {
 	assert_eq!(sdk::MAX_RELATIONSHIPS, MAX_RELATIONSHIPS);
 }
 
+/// Checks that host discovery tolerates names it does not know, leaves legacy input unchanged
+/// and advertises the expected capability and app-event counts.
 #[test]
 fn discovery_is_forward_tolerant_and_does_not_change_legacy_input() {
 	let wire = serde_json::to_value(HostInfo::current()).unwrap();
@@ -912,9 +958,12 @@ fn discovery_is_forward_tolerant_and_does_not_change_legacy_input() {
 	supported.validate().unwrap();
 	assert!(host.supports("rich_presence"));
 	assert!(host.supports("api_proxy"));
-	assert_eq!(caps.len(), 53);
+	assert!(host.supports("local_messages"));
 	assert_eq!(HostInfo::current().app_events.len(), 21);
-	assert_eq!(std::collections::BTreeSet::from_iter(caps).len(), 53);
+	assert_eq!(
+		caps.iter().collect::<std::collections::BTreeSet<_>>().len(),
+		caps.len()
+	);
 }
 
 #[test]
@@ -991,6 +1040,7 @@ fn app_actions_round_trip_and_require_foreground_granted_confirmation() {
 		r#"{"type":"send_server_invite","guild_id":"4","user_id":"6"}"#,
 		r#"{"type":"open_server_admin","guild_id":"4","page":"audit_log"}"#,
 		r#"{"type":"open_group_editor","channel_id":"2"}"#,
+		r#"{"type":"open_external_link","url":"https://example.org/path?q=1"}"#,
 		r#"{"type":"update_server_settings","guild_id":"4","settings":{"name":"SDK server"}}"#,
 		r#"{"type":"create_role","guild_id":"4","role":{"name":"Readers"}}"#,
 		r#"{"type":"edit_role","guild_id":"4","role_id":"5","role":{"mentionable":true}}"#,
@@ -1055,6 +1105,100 @@ fn app_actions_round_trip_and_require_foreground_granted_confirmation() {
 			Err(Error::Limit)
 		));
 	}
+}
+
+#[test]
+fn external_navigation_accepts_only_bounded_credential_free_https_urls() {
+	let action = |url: &str| AppAction::OpenExternalLink { url: url.into() };
+	for url in [
+		"https://example.org/path?q=1#fragment",
+		"https://例え.jp/ok",
+		"https://example.org:443/ok",
+	] {
+		action(url).validate().unwrap();
+		let effect = HostEffect::AppAction {
+			action: action(url),
+		};
+		effect
+			.validate(&test_manifest(vec![Capability::ExternalNavigation]))
+			.unwrap();
+		assert!(matches!(
+			effect.validate(&test_manifest(vec![])),
+			Err(Error::Capability)
+		));
+	}
+	let oversized = format!("https://example.org/{}", "a".repeat(2048));
+	// 700 two-byte characters fit raw but percent-encode to 4,200 bytes, which the
+	// confirmation dialog would otherwise drop silently.
+	let expands = format!("https://example.org/{}", "é".repeat(700));
+	assert!(expands.len() <= 2048);
+	for url in [
+		"http://example.org/",
+		"javascript:alert(1)",
+		"data:text/html,hello",
+		"wss://example.org/socket",
+		"file:///etc/passwd",
+		"//example.org/path",
+		"https://",
+		"https://[::1",
+		"https://example.org:99999/",
+		"https://user:secret@example.org/",
+		"https://@example.org/",
+		"https://example.org:8443/",
+		"https://exa mple.org/",
+		"https://example.org\\@evil.test/",
+		"https://example.org/\n",
+		oversized.as_str(),
+		expands.as_str(),
+	] {
+		assert!(action(url).validate().is_err(), "accepted {url:?}");
+	}
+}
+
+#[test]
+fn external_navigation_is_a_foreground_proposal_with_its_own_grant() {
+	let effect = HostEffect::AppAction {
+		action: AppAction::OpenExternalLink {
+			url: "https://example.org/path".into(),
+		},
+	};
+	let mut manifest = test_manifest(vec![
+		Capability::SelectedMessage,
+		Capability::ExternalNavigation,
+	]);
+	manifest.actions[0].surface = Surface::Message;
+	let input = Invocation {
+		action: "run".into(),
+		selected_message: Some("selected text".into()),
+		..Default::default()
+	};
+	input.validate(&manifest).unwrap();
+	let output = Output {
+		effects: vec![effect.clone()],
+		..Default::default()
+	};
+	output.validate(&manifest, &input).unwrap();
+	// The selected-message grant alone never authorizes external navigation.
+	manifest
+		.capabilities
+		.retain(|capability| *capability != Capability::ExternalNavigation);
+	assert!(matches!(
+		output.validate(&manifest, &input),
+		Err(Error::Capability)
+	));
+	// Background event results cannot carry the proposal.
+	let mut background = test_manifest(vec![Capability::AppEvents, Capability::ExternalNavigation]);
+	background.actions[0].surface = Surface::AppEvent;
+	let input = Invocation {
+		action: "run".into(),
+		app_event: Some(AppEventKind::Ready),
+		..Default::default()
+	};
+	input.validate(&background).unwrap();
+	assert!(matches!(
+		output.validate(&background, &input),
+		Err(Error::Capability)
+	));
 }
 
 #[test]

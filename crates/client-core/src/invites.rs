@@ -152,6 +152,9 @@ mod tests {
 				"synthetic".into(),
 				Ok(model::InvitePreview {
 					guild: Some(model::Id(2)),
+					about: None,
+					guild_icon: None,
+					voice_channel: None,
 					channel: None,
 					embed: model::Embed::default(),
 				}),
@@ -178,6 +181,9 @@ mod tests {
 				code: "synthetic".into(),
 				result: Ok(Box::new(model::InvitePreview {
 					guild: Some(model::Id(2)),
+					about: None,
+					guild_icon: None,
+					voice_channel: None,
 					channel: None,
 					embed,
 				})),
@@ -430,6 +436,9 @@ mod join_tests {
 					Instant::now(),
 					Some(Ok(model::InvitePreview {
 						guild: Some(model::Id(2)),
+						about: None,
+						guild_icon: None,
+						voice_channel: None,
 						channel: None,
 						embed: model::Embed::default(),
 					})),
@@ -466,6 +475,7 @@ mod join_tests {
 				state.apply(crate::Envelope {
 					generation: state.generation,
 					event: crate::Event::GuildJoined(model::Guild {
+						banner: None,
 						default_message_notifications: None,
 						stickers: None,
 						id: model::Id(2),
@@ -488,6 +498,8 @@ mod join_tests {
 			auth: crate::auth::AuthState::Authenticated,
 			gateway_connected: true,
 			channels: vec![model::Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: group_id,
 				guild: None,
 				name: "Synthetic group".into(),
@@ -518,6 +530,8 @@ mod join_tests {
 			gateway_connected: true,
 			channels: vec![
 				model::Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: group_id,
 					guild: None,
 					name: "Synthetic group".into(),
@@ -532,6 +546,8 @@ mod join_tests {
 					message_count: None,
 				},
 				model::Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: other_id,
 					guild: None,
 					name: "Other DM".into(),

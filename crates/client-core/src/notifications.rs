@@ -15,11 +15,18 @@ pub struct Notification {
 	pub sender: String,
 	pub preview: String,
 	pub avatar_key: String,
+	/// The account owner is mentioned by ID; notification admission matches on it.
 	direct: bool,
+	/// The message came from a direct or group conversation rather than a server.
+	conversation: bool,
 	everyone: bool,
 	roles: Vec<Id>,
 }
 impl Notification {
+	/// Whether the message came from a direct or group conversation.
+	pub fn is_direct(&self) -> bool {
+		self.conversation
+	}
 	fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.roles.capacity() * size_of::<Id>()
@@ -49,7 +56,8 @@ pub(crate) struct Activity {
 	counts: BTreeMap<Id, u32>,
 	high_water: BTreeMap<Id, Id>,
 	observed_counts: BTreeMap<Id, (u32, u32)>,
-	observed: VecDeque<(Id, Id, bool)>,
+	/// Channel, message, local mention, service coverage, and proven service contribution at creation.
+	observed: VecDeque<(Id, Id, bool, bool, bool)>,
 	notifications: VecDeque<Notification>,
 }
 impl Activity {
@@ -68,7 +76,7 @@ impl Activity {
 	}
 	pub(crate) fn delete(&mut self, channel: Id, message: Id) {
 		self.observed
-			.retain(|(c, id, _)| (*c, *id) != (channel, message));
+			.retain(|(c, id, ..)| (*c, *id) != (channel, message));
 		self.notifications
 			.retain(|n| (n.channel, n.message) != (channel, message));
 		if self.observed_counts.contains_key(&channel) {
@@ -82,25 +90,63 @@ impl Activity {
 	pub(crate) fn set_count(&mut self, channel: Id, count: u32) {
 		self.counts.insert(channel, count);
 	}
-	pub(crate) fn ack(&mut self, channel: Id, message: Option<Id>, count: Option<u32>) {
+	/// Prune read observations/alerts and count only proven service contributions removed.
+	fn retain_unread(&mut self, channel: Id, message: Option<Id>) -> u32 {
+		let mut acknowledged = 0;
 		self.observed
-			.retain(|(c, id, _)| *c != channel || message.is_none_or(|read| *id > read));
+			.retain(|(c, id, _, covered, service_mention)| {
+				let keep = *c != channel || message.is_none_or(|read| *id > read);
+				if !keep && *covered && *service_mention {
+					acknowledged += 1;
+				}
+				keep
+			});
 		self.notifications
 			.retain(|n| n.channel != channel || message.is_none_or(|read| n.message > read));
-		// The service count includes messages after this ACK. Avoid counting those twice.
-		if let Some(count) = count {
-			self.counts.insert(channel, count);
-			self.observed.retain(|(c, ..)| *c != channel);
-		} else {
-			// Without a refreshed service count, only retained observed messages are countable.
+		acknowledged
+	}
+
+	/// HTTP success removes known acknowledged mentions without discarding unknown service
+	/// activity. The monotonic high water prevents stale latest metadata clearing the baseline.
+	pub(crate) fn ack_local(&mut self, channel: Id, message: Id, latest: Option<Id>) {
+		let acknowledged = self.retain_unread(channel, Some(message));
+		if let Some(count) = self.counts.get_mut(&channel) {
+			*count = count.saturating_sub(acknowledged);
+		}
+		let latest = latest.max(self.high_water.get(&channel).copied());
+		if latest.is_some_and(|latest| latest <= message) {
 			self.counts.remove(&channel);
 		}
 		self.recount(channel);
 	}
+
+	/// Apply a Gateway count while retaining bounded per-message evidence for later local reads.
+	pub(crate) fn ack(&mut self, channel: Id, message: Option<Id>, count: Option<u32>) {
+		self.retain_unread(channel, message);
+		// The service count includes messages after this ACK. Avoid counting those twice.
+		if let Some(count) = count {
+			self.counts.insert(channel, count);
+			for (c, _, _, covered, _) in &mut self.observed {
+				if *c == channel {
+					*covered = true;
+				}
+			}
+		} else {
+			// Without a refreshed service count, only retained observed messages are countable.
+			self.counts.remove(&channel);
+			for (c, _, _, covered, _) in &mut self.observed {
+				if *c == channel {
+					*covered = false;
+				}
+			}
+		}
+		self.recount(channel);
+	}
+	/// Count only activity not already represented by the current service baseline.
 	fn recount(&mut self, channel: Id) {
 		let mut counts = (0, 0);
-		for (c, _, mention) in &self.observed {
-			if *c == channel {
+		for (c, _, mention, covered, _) in &self.observed {
+			if *c == channel && !covered {
 				counts.0 += 1;
 				counts.1 += u32::from(*mention);
 			}
@@ -138,6 +184,10 @@ pub struct Setting {
 	pub hide_muted_channels: Option<bool>,
 	pub channels: Vec<(Id, Option<bool>, Option<u8>)>,
 	pub channel_mute_until: Vec<(Id, i64)>,
+	/// Guild settings flags; unknown until a full settings row is admitted.
+	pub flags: Option<u32>,
+	/// Known channel override flags, sorted by channel ID; absent rows are 0 when known.
+	pub channel_flags: Vec<(Id, u32)>,
 }
 impl Setting {
 	fn muted(&self) -> Option<bool> {
@@ -155,6 +205,17 @@ impl Setting {
 		size_of::<Self>()
 			+ self.channels.capacity() * size_of::<(Id, Option<bool>, Option<u8>)>()
 			+ self.channel_mute_until.capacity() * size_of::<(Id, i64)>()
+			+ self.channel_flags.capacity() * size_of::<(Id, u32)>()
+	}
+	/// Flags for one channel override, when this row's overrides are known.
+	pub(crate) fn channel_flags(&self, channel: Id) -> Option<u32> {
+		match self
+			.channel_flags
+			.binary_search_by_key(&channel, |(id, _)| *id)
+		{
+			Ok(index) => Some(self.channel_flags[index].1),
+			Err(_) => self.overrides_known.then_some(0),
+		}
 	}
 	fn mute_expired(&self, channel: Id) -> bool {
 		self.channel_mute_until
@@ -180,6 +241,7 @@ impl Event {
 						.map(|e| {
 							e.channels.capacity() * size_of::<(Id, Option<bool>, Option<u8>)>()
 								+ e.channel_mute_until.capacity() * size_of::<(Id, i64)>()
+								+ e.channel_flags.capacity() * size_of::<(Id, u32)>()
 						})
 						.sum::<usize>()
 			}
@@ -202,7 +264,7 @@ impl Preferences {
 			self.setting(Some(guild)).cloned().unwrap_or_default()
 		}
 	}
-	fn setting(&self, guild: Option<Id>) -> Option<&Setting> {
+	pub(crate) fn setting(&self, guild: Option<Id>) -> Option<&Setting> {
 		static DEFAULT_GUILD: Setting = Setting {
 			overrides_known: true,
 			guild: None,
@@ -214,6 +276,8 @@ impl Preferences {
 			hide_muted_channels: Some(false),
 			channels: Vec::new(),
 			channel_mute_until: Vec::new(),
+			flags: Some(0),
+			channel_flags: Vec::new(),
 		};
 		self.settings
 			.get(&guild)
@@ -310,7 +374,9 @@ impl State {
 			}
 			_ => self.channel_unread(channel) == Some(true),
 		};
-		unread && !self.muted_for_guild_rail(channel)
+		// Channels removed from the opt-in channel list do not light the server; mentions still
+		// count through the separate mention badge.
+		unread && !self.muted_for_guild_rail(channel) && self.channel_listed(channel)
 	}
 
 	pub fn muted_for_guild_rail(&self, channel: &model::Channel) -> bool {
@@ -433,6 +499,64 @@ impl State {
 		self.check_notification_capacity()
 	}
 
+	/// Records a confirmed channel-list write; other override fields keep their known values.
+	pub(crate) fn confirm_channel_list(
+		&mut self,
+		write: &crate::channel_list::Write,
+	) -> Result<(), &'static str> {
+		let guild = write.guild;
+		let initial = self.notification_preferences.initial_guild_setting(guild);
+		let preferences = &mut self.notification_preferences;
+		let existing = preferences.settings.get(&Some(guild));
+		if existing.is_none() && preferences.settings.len() >= MAX_NAV {
+			return Err("Notification settings exceed safe capacity");
+		}
+		let added = write
+			.channels
+			.iter()
+			.filter(|(id, _)| !existing.is_some_and(|s| s.channels.iter().any(|(c, ..)| c == id)))
+			.count();
+		if preferences
+			.settings
+			.values()
+			.map(|s| s.channels.len())
+			.sum::<usize>()
+			.saturating_add(added)
+			> MAX_NAV
+		{
+			return Err("Notification settings exceed safe capacity");
+		}
+		let setting = preferences
+			.settings
+			.entry(Some(guild))
+			.or_insert_with(|| Setting {
+				guild: Some(guild),
+				..initial
+			});
+		// A row whose flags became unknown meanwhile stays read-only.
+		if let Some(flags) = write.flags
+			&& setting.flags.is_some()
+		{
+			setting.flags = Some(flags);
+		}
+		let known = setting.overrides_known;
+		for (channel, flags) in &write.channels {
+			if !setting.channels.iter().any(|(id, ..)| id == channel) {
+				setting
+					.channels
+					.push((*channel, known.then_some(false), known.then_some(3)));
+			}
+			match setting
+				.channel_flags
+				.binary_search_by_key(channel, |(id, _)| *id)
+			{
+				Ok(index) => setting.channel_flags[index].1 = *flags,
+				Err(index) => setting.channel_flags.insert(index, (*channel, *flags)),
+			}
+		}
+		self.check_notification_capacity()
+	}
+
 	pub fn hides_muted_channels(&self, guild: Id) -> Option<bool> {
 		self.notification_preferences
 			.setting(Some(guild))
@@ -500,6 +624,22 @@ impl State {
 			})
 			.unwrap_or_else(|| (self.demo || setting.muted.is_some()).then_some(false))
 	}
+	/// Service mute state without a pending optimistic toggle; missing partial overrides stay unknown.
+	fn confirmed_dm_muted(&self, channel: Id) -> Option<bool> {
+		let Some(setting) = self.notification_preferences.settings.get(&None) else {
+			return (self.demo || self.notification_preferences.complete).then_some(false);
+		};
+		match setting.channels.iter().find(|(id, ..)| *id == channel) {
+			Some((_, muted, _)) if *muted == Some(true) && setting.mute_expired(channel) => {
+				Some(false)
+			}
+			Some((_, muted, _)) => *muted,
+			None => {
+				(self.demo || setting.overrides_known || self.notification_preferences.complete)
+					.then_some(false)
+			}
+		}
+	}
 	pub(crate) fn confirm_dm_muted(
 		&mut self,
 		channel: Id,
@@ -552,8 +692,9 @@ impl State {
 					&& !self.message_request_pending(channel.id)
 					&& !self.spam_direct(channel.id)
 					&& (Some(channel.id) == call
-						|| self.channel_unread(channel) == Some(true)
-						|| self.unread_count(channel.id) > 0)
+						|| (self.dm_muted(channel.id) != Some(true)
+							&& (self.channel_unread(channel) == Some(true)
+								|| self.unread_count(channel.id) > 0)))
 			})
 			.map(|channel| (self.channel_activity(channel), channel.id))
 			.collect();
@@ -565,8 +706,9 @@ impl State {
 		}
 		rows.into_iter().take(15).map(|(_, id)| id).collect()
 	}
-	/// Service badge count plus bounded activity observed since that count. A lower bound
-	/// when history or settings are incomplete; this is not an exact total unread count.
+	/// Service badge count plus bounded activity observed since that count. Incomplete
+	/// history can undercount; a partial HTTP read can retain a stale service baseline
+	/// until the Gateway count arrives. This is not an exact total unread count.
 	pub fn unread_count(&self, channel: Id) -> u32 {
 		if self.can_view(channel) {
 			self.read_state.activity.count(channel, false)
@@ -752,7 +894,13 @@ impl State {
 							}) {
 							return true;
 						}
+						let flagged: BTreeSet<_> =
+							s.channel_flags.iter().map(|(id, _)| *id).collect();
 						channels.len() != s.channels.len()
+							|| flagged.len() != s.channel_flags.len()
+							|| s.channel_flags
+								.iter()
+								.any(|(id, _)| !channels.contains_key(id))
 					}) {
 					self.notification_preferences = Preferences::default();
 					return Err(
@@ -760,6 +908,7 @@ impl State {
 					);
 				}
 				self.observe_server_notification_settings(&entries);
+				self.observe_channel_list_settings(&entries);
 				if replace {
 					self.notification_preferences.settings.clear();
 					self.startup_warnings.notifications = false;
@@ -767,6 +916,7 @@ impl State {
 				}
 				for mut setting in entries {
 					setting.overrides_known = true;
+					setting.channel_flags.sort_unstable_by_key(|(id, _)| *id);
 					self.notification_preferences
 						.settings
 						.insert(setting.guild, setting);
@@ -775,9 +925,40 @@ impl State {
 		}
 		Ok(())
 	}
+	/// Only proven contributions are subtracted from an opaque service count. Capture this
+	/// while observing the message: later relationship, mute or role changes cannot rewrite it.
+	fn service_mention_at_creation(&self, message: &Message) -> bool {
+		if self.service_author_excluded(message.author.id) != Some(false)
+			|| !self.counts_toward_mention_badge(message)
+		{
+			return false;
+		}
+		let Some(channel) = self.channel(message.channel) else {
+			return false;
+		};
+		let direct = self
+			.user
+			.as_ref()
+			.is_some_and(|owner| message.mentions.iter().any(|u| u.id == owner.id));
+		if channel.guild.is_none() {
+			return direct || self.confirmed_dm_muted(channel.id) == Some(false);
+		}
+		// Positive ping matches use the admitted guild preferences/member roles. The global
+		// MENTION_ON_ALL_MESSAGES switch is not represented by the current settings model;
+		// non-ping contributions are therefore unknown, never guessed or subtracted.
+		self.mention_matches(
+			message.channel,
+			direct,
+			message.mention_everyone,
+			&message.mention_roles,
+		)
+	}
+	/// Classify local badges from current admitted state; service subtraction needs separate evidence.
 	pub(crate) fn counts_toward_mention_badge(&self, message: &Message) -> bool {
 		// Private recipient-remove rows are not mentions. Discord message type 2.
 		if message.kind == 2
+			|| self.user_blocked(message.author.id) == Some(true)
+			|| self.user_ignored(message.author.id) == Some(true)
 			|| !model::valid_mention_roles(&message.mention_roles)
 			|| self
 				.user
@@ -790,6 +971,14 @@ impl State {
 			.user
 			.as_ref()
 			.is_some_and(|owner| message.mentions.iter().any(|user| user.id == owner.id));
+		if !direct
+			&& self
+				.channel(message.channel)
+				.is_some_and(|c| c.guild.is_none())
+			&& self.dm_muted(message.channel) == Some(true)
+		{
+			return false;
+		}
 		self.mention_matches(
 			message.channel,
 			direct,
@@ -924,18 +1113,21 @@ impl State {
 		}
 		let direct = message.mentions.iter().any(|u| u.id == owner.id);
 		let mention = self.counts_toward_mention_badge(message);
+		let service_mention = self.service_mention_at_creation(message);
 		// Silent messages still contribute to badges, but never enqueue an OS alert.
 		let allowed = !message.suppress_notifications
 			&& self.user_blocked(message.author.id) != Some(true)
+			&& self.user_ignored(message.author.id) != Some(true)
 			&& self.notification_allowed_for(message.channel, mention);
 		{
 			let activity = &mut self.read_state.activity;
 			// ponytail: retain 4096 observed messages; counts become a lower bound after eviction.
 			while activity.observed.len() >= MAX_OBSERVED
-				|| (activity.observed.len() + 1) * size_of::<(Id, Id, bool)>() > MAX_OBSERVED_BYTES
+				|| (activity.observed.len() + 1) * size_of::<(Id, Id, bool, bool, bool)>()
+					> MAX_OBSERVED_BYTES
 			{
-				if let Some((channel, _, mention)) = activity.observed.pop_front()
-					&& let Some(counts) = activity.observed_counts.get_mut(&channel)
+				if let Some((channel, _, mention, covered, _)) = activity.observed.pop_front()
+					&& !covered && let Some(counts) = activity.observed_counts.get_mut(&channel)
 				{
 					counts.0 -= 1;
 					counts.1 -= u32::from(mention);
@@ -944,9 +1136,13 @@ impl State {
 					}
 				}
 			}
-			activity
-				.observed
-				.push_back((message.channel, message.id, mention));
+			activity.observed.push_back((
+				message.channel,
+				message.id,
+				mention,
+				false,
+				service_mention,
+			));
 			let counts = activity.observed_counts.entry(message.channel).or_default();
 			counts.0 += 1;
 			counts.1 += u32::from(mention);
@@ -984,6 +1180,9 @@ impl State {
 			preview,
 			avatar_key: message.author.avatar_key(),
 			direct,
+			conversation: self
+				.channel(message.channel)
+				.is_some_and(|channel| channel.guild.is_none()),
 			everyone: message.mention_everyone,
 			roles: message.mention_roles.clone(),
 		};
@@ -1012,6 +1211,7 @@ mod tests {
 	use model::{Channel, Guild, Patch, User, permissions as p};
 	fn notification_state() -> State {
 		let owner = User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: Id(2),
@@ -1026,6 +1226,7 @@ mod tests {
 			gateway_connected: true,
 			auth: crate::auth::AuthState::Authenticated,
 			guilds: vec![Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				id: Id(1),
@@ -1036,6 +1237,8 @@ mod tests {
 			channels: [20, 21]
 				.into_iter()
 				.map(|id| Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(id),
 					guild: Some(Id(1)),
 					kind: 0,
@@ -1127,6 +1330,8 @@ mod tests {
 					suppress_roles: Some(false),
 					hide_muted_channels: None,
 					channel_mute_until: vec![],
+					flags: Some(0),
+					channel_flags: vec![],
 					channels: vec![],
 				}],
 				replace: true,
@@ -1418,6 +1623,7 @@ mod tests {
 
 	fn message(id: u64, channel: u64) -> Message {
 		let owner = User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: Id(2),
@@ -1453,6 +1659,7 @@ mod tests {
 			reply_deleted: false,
 			interaction: None,
 			forwarded: false,
+			forward_origin: None,
 			unsupported: false,
 			components: vec![],
 			application_id: None,
@@ -1705,6 +1912,7 @@ mod tests {
 			assert!(state.take_notification().is_none());
 		}
 	}
+	/// Checks pruning and recounting cannot grow channel state for unknown deletions or retain empty observations.
 	#[test]
 	fn unknown_deletes_and_empty_recounts_never_admit_channel_state() {
 		let mut activity = Activity::default();
@@ -1715,7 +1923,9 @@ mod tests {
 		assert!(activity.observed_counts.is_empty());
 		assert!(activity.high_water.is_empty());
 		assert!(activity.counts.is_empty());
-		activity.observed.push_back((Id(1), Id(2), true));
+		activity
+			.observed
+			.push_back((Id(1), Id(2), true, false, true));
 		activity.recount(Id(1));
 		assert_eq!(activity.count(Id(1), true), 1);
 		activity.delete(Id(1), Id(2));

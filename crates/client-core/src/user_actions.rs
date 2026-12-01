@@ -10,6 +10,8 @@ pub const MAX_RELATIONSHIPS: usize = 4000;
 pub const MAX_RELATIONSHIP_BYTES: usize = 128 * 1024;
 pub const MAX_FRIEND_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_RESTRICTED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IGNORED_BYTES: usize = 512 * 1024;
+const IGNORED_ENTRY_BYTES: usize = size_of::<(Id, bool)>() + 64;
 /// Group DMs hold ten people: the signed-in account and nine others it invites.
 pub const MAX_GROUP_RECIPIENTS: usize = 9;
 
@@ -245,6 +247,8 @@ pub struct Actions {
 	friends_known: bool,
 	restricted: BTreeMap<Id, (model::User, String, bool)>,
 	restricted_known: bool,
+	/// Committed status survives missing display profiles; bounded independently.
+	ignored: BTreeMap<Id, bool>,
 	relationships: BTreeMap<Id, bool>,
 	message_requests: BTreeSet<Id>,
 	spam_directs: BTreeSet<Id>,
@@ -253,6 +257,8 @@ pub struct Actions {
 	view: u64,
 	sequence: u64,
 	pending: Option<(Action, u64, bool)>,
+	/// Outcome of the latest finished request: its id and whether the write succeeded.
+	completed: Option<(u64, bool)>,
 	challenge: Option<(std::time::Instant, crate::captcha::Challenge)>,
 	// Friendship is required only for the existing friend-only navigation callers.
 	dm_origin: Option<(Option<Id>, u64, bool)>,
@@ -266,6 +272,11 @@ impl Actions {
 	pub(crate) fn reset(&mut self) {
 		*self = Self {
 			sequence: self.sequence,
+			completed: self
+				.pending
+				.as_ref()
+				.map(|(_, request, _)| (*request, false))
+				.or(self.completed),
 			view: self.view.wrapping_add(1),
 			..Self::default()
 		};
@@ -593,6 +604,9 @@ impl State {
 	fn release_challenge(&mut self, cancelled: bool) {
 		self.user_actions.challenge = None;
 		let direct = matches!(self.user_actions.pending, Some((Action::OpenDm(_), _, _)));
+		if let Some((_, request, _)) = &self.user_actions.pending {
+			self.user_actions.completed = Some((*request, false));
+		}
 		self.user_actions.pending = None;
 		if direct {
 			self.user_actions.dm_origin = None;
@@ -729,6 +743,31 @@ impl State {
 			.get(&user)
 			.map(|(_, name)| name.as_str())
 	}
+	/// Committed relationship snapshots only; optimistic toggles cannot prove server eligibility.
+	pub(crate) fn service_author_excluded(&self, user: Id) -> Option<bool> {
+		let blocked = self
+			.user_actions
+			.relationships
+			.get(&user)
+			.copied()
+			.or_else(|| (self.demo || self.user_actions.known).then_some(false));
+		let ignored = self
+			.user_actions
+			.ignored
+			.get(&user)
+			.copied()
+			.or_else(|| self.user_actions.restricted.get(&user).map(|entry| entry.2))
+			.or_else(|| (self.demo || self.user_actions.restricted_known).then_some(false));
+		match (blocked, ignored) {
+			(Some(true), _) | (_, Some(true)) => Some(true),
+			(Some(false), Some(false)) => {
+				let changing = matches!(&self.user_actions.pending,
+					Some((Action::Block {user: target, ..} | Action::Ignore {user: target, ..}, _, _)) if *target == user);
+				(!changing).then_some(false)
+			}
+			_ => None,
+		}
+	}
 	pub fn user_blocked(&self, user: Id) -> Option<bool> {
 		if let Some((
 			Action::Block {
@@ -762,10 +801,31 @@ impl State {
 		{
 			return Some(*ignored);
 		}
+		if let Some(ignored) = self.user_actions.ignored.get(&user) {
+			return Some(*ignored);
+		}
 		if let Some((_, _, ignored)) = self.user_actions.restricted.get(&user) {
 			return Some(*ignored);
 		}
 		(self.demo || self.user_actions.restricted_known).then_some(false)
+	}
+	/// Record a committed ignore/unignore without requiring a display profile.
+	fn store_ignored(&mut self, user: Id, ignored: bool) -> Result<(), &'static str> {
+		if user.0 == 0 {
+			return Err("Invalid restricted user update");
+		}
+		let actions = &mut self.user_actions;
+		if !actions.ignored.contains_key(&user) {
+			while actions.ignored.len() >= MAX_RELATIONSHIPS
+				|| (actions.ignored.len() + 1) * IGNORED_ENTRY_BYTES > MAX_IGNORED_BYTES
+			{
+				actions.ignored.pop_first();
+				// An evicted profile-less status must become unknown, never implicitly unignored.
+				actions.restricted_known = false;
+			}
+		}
+		actions.ignored.insert(user, ignored);
+		Ok(())
 	}
 	pub(crate) fn pending_dm_muted(&self, channel: Id) -> Option<bool> {
 		match &self.user_actions.pending {
@@ -782,6 +842,13 @@ impl State {
 	}
 	pub fn user_action_pending(&self) -> bool {
 		self.user_actions.pending.is_some()
+	}
+	/// Whether the write queued as `request` succeeded; `None` while it is pending or superseded.
+	pub fn user_action_completed(&self, request: u64) -> Option<bool> {
+		self.user_actions
+			.completed
+			.filter(|(id, _)| *id == request)
+			.map(|(_, ok)| ok)
 	}
 	pub fn user_action_status(&self) -> Option<&'static str> {
 		self.user_actions.status
@@ -815,7 +882,7 @@ impl State {
 		}
 		self.open_dm(user.id, false)
 	}
-	fn dm_target_allowed(&self, user: Id, friend_only: bool) -> bool {
+	pub(crate) fn dm_target_allowed(&self, user: Id, friend_only: bool) -> bool {
 		user.0 != 0
 			&& self.user.as_ref().is_some_and(|owner| owner.id != user)
 			&& self.user_blocked(user) == Some(false)
@@ -994,7 +1061,8 @@ impl State {
 		self.user_actions.group_origin = None;
 		self.user_actions.created_group = None;
 		self.user_actions.challenge = None;
-		if let Some((action, _, _)) = self.user_actions.pending.take() {
+		if let Some((action, request, _)) = self.user_actions.pending.take() {
+			self.user_actions.completed = Some((request, false));
 			if matches!(action, Action::Block { .. }) {
 				self.user_actions.bump_view();
 			}
@@ -1081,6 +1149,7 @@ impl State {
 						});
 					}
 				};
+				self.user_actions.completed = Some((request, true));
 				self.user_actions.pending = None;
 				let id = channel.id;
 				// Preserve newer Gateway metadata; otherwise use the normal navigation bounds.
@@ -1138,6 +1207,7 @@ impl State {
 						});
 					}
 				};
+				self.user_actions.completed = Some((request, true));
 				self.user_actions.pending = None;
 				let id = channel.id;
 				if self.channel(id).is_none() {
@@ -1303,6 +1373,7 @@ impl State {
 									name: "Unknown user".into(),
 									avatar: None,
 									discriminator: 0,
+									username: None,
 									primary_guild: None,
 									cosmetics: None,
 									webhook: false,
@@ -1459,6 +1530,7 @@ impl State {
 			}
 			Event::Restrictions(entries) => {
 				self.user_actions.restricted.clear();
+				self.user_actions.ignored.clear();
 				self.user_actions.restricted_known = false;
 				if let Some(entries) = entries {
 					if entries.len() > MAX_RELATIONSHIPS
@@ -1479,9 +1551,16 @@ impl State {
 								.is_some()
 						{
 							self.user_actions.restricted.clear();
+							self.user_actions.ignored.clear();
 							return Err("Restricted users contain invalid or duplicate profiles");
 						}
 					}
+					self.user_actions.ignored = self
+						.user_actions
+						.restricted
+						.iter()
+						.map(|(id, entry)| (*id, entry.2))
+						.collect();
 					self.user_actions.restricted_known = true;
 				}
 			}
@@ -1497,6 +1576,7 @@ impl State {
 					*observed = true;
 				}
 				let Some(ignored) = ignored else {
+					self.store_ignored(user, false)?;
 					self.user_actions.restricted.remove(&user);
 					return Ok(());
 				};
@@ -1530,6 +1610,7 @@ impl State {
 				} else if let Some(entry) = self.user_actions.restricted.get_mut(&user) {
 					entry.2 = ignored;
 				}
+				self.store_ignored(user, ignored)?;
 			}
 			Event::Relationships(entries) => {
 				if let Some((Action::Block { .. }, _, observed)) = &mut self.user_actions.pending {
@@ -1640,6 +1721,7 @@ impl State {
 					return Ok(());
 				}
 				let observed = *observed;
+				self.user_actions.completed = Some((request, result.is_ok()));
 				self.user_actions.pending = None;
 				self.user_actions.challenge = None;
 				if matches!(action, Action::OpenDm(_)) {
@@ -2394,7 +2476,14 @@ mod tests {
 			let write = state
 				.set_friend_nickname(user.id, "Private name".into())
 				.unwrap();
+			let id = |command: &Command| match command {
+				Command::UserAction { request, .. } => *request,
+				_ => panic!("expected a user action"),
+			};
+			let first = id(&write);
+			assert_eq!(state.user_action_completed(first), None);
 			finish(&mut state, write, Ok(()));
+			assert_eq!(state.user_action_completed(first), Some(true));
 			assert_eq!(state.user_display_name(&user), "Private name");
 			assert_eq!(state.conversation_name(&state.channels[0]), "Private name");
 			let write = state
@@ -2406,7 +2495,11 @@ mod tests {
 					text: "Newest name".into(),
 				})
 				.unwrap();
+			let late = id(&write);
 			finish(&mut state, write, Ok(()));
+			// A Gateway update that already showed other text still completes the request.
+			assert_eq!(state.user_action_completed(late), Some(true));
+			assert_eq!(state.user_action_completed(first), None);
 			assert_eq!(state.friend_nickname(user.id), Some("Newest name"));
 			let write = state
 				.set_friend_nickname(user.id, "Removed friend".into())
@@ -2420,6 +2513,23 @@ mod tests {
 				.unwrap();
 			finish(&mut state, write, Ok(()));
 			assert_eq!(state.friend_nickname(user.id), None);
+			// Failures, cancellations and rejections all report an unsuccessful outcome.
+			state
+				.apply_user_action(Event::Friends(Some(vec![(
+					user.clone(),
+					"synthetic".into(),
+				)])))
+				.unwrap();
+			for outcome in 0..3 {
+				let write = state.set_friend_nickname(user.id, String::new()).unwrap();
+				let request = id(&write);
+				match outcome {
+					0 => finish(&mut state, write, Err(Failure::Forbidden)),
+					1 => state.cancel_user_action(),
+					_ => state.command_rejected(write),
+				}
+				assert_eq!(state.user_action_completed(request), Some(false));
+			}
 			assert!(
 				!format!(
 					"{:?}",
@@ -2763,9 +2873,37 @@ mod tests {
 			assert!(state.add_profile_friend(Id(3)).is_none());
 		}
 	}
+	/// Fills the committed status index to exercise conservative eviction, then verifies logout removes retained exclusions.
+	#[test]
+	fn committed_ignore_capacity_eviction_becomes_unknown_and_logout_forgets_it() {
+		let mut state = state();
+		state
+			.apply_user_action(Event::Relationships(Some(vec![])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Restrictions(Some(vec![])))
+			.unwrap();
+		for id in 100..=100 + MAX_RELATIONSHIPS as u64 {
+			state
+				.apply_user_action(Event::Restriction {
+					user: Id(id),
+					ignored: Some(true),
+					profile: None,
+				})
+				.unwrap();
+		}
+		let newest = Id(100 + MAX_RELATIONSHIPS as u64);
+		assert_eq!(state.user_ignored(newest), Some(true));
+		assert_eq!(state.service_author_excluded(Id(100)), None);
+		assert!(state.user_actions.ignored.len() <= MAX_RELATIONSHIPS);
+		assert!(state.user_actions.ignored.len() * IGNORED_ENTRY_BYTES <= MAX_IGNORED_BYTES);
+		state.logout();
+		assert_eq!(state.user_ignored(newest), None);
+	}
 	/// Synthetic authenticated state for user-action tests.
 	fn state() -> State {
 		let user = |id| model::User {
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 			id: Id(id),
@@ -2781,6 +2919,8 @@ mod tests {
 			gateway_connected: true,
 			selected: Some(Id(10)),
 			channels: vec![model::Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(10),
 				guild: None,
 				kind: 1,

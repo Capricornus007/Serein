@@ -388,7 +388,7 @@ fn worker(
 
 fn publish(status: &AtomicU64, generation: u64, outcome: Status) {
 	// An OS result must not overwrite the next session/dismissal's state.
-	let _ = status.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+	let _ = status.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
 		(current >> 8 == generation).then_some(encoded(generation, outcome))
 	});
 }
@@ -396,6 +396,10 @@ fn publish(status: &AtomicU64, generation: u64, outcome: Status) {
 fn authorize() -> Status {
 	#[cfg(target_os = "macos")]
 	{
+		if notify_rust::check_bundle().is_err() {
+			return Status::Unavailable;
+		}
+		request_badge_authorization();
 		match notify_rust::request_auth_blocking() {
 			Ok(true) => Status::Ready,
 			Ok(false) => Status::Denied,
@@ -417,6 +421,27 @@ fn authorize() -> Status {
 	{
 		Status::Ready
 	}
+}
+
+/// mac-usernotifications 0.3.1 requests only alerts and sounds, which leaves the Dock unread
+/// badge without a Notifications setting. Asking for all three first keeps a single prompt;
+/// the crate's request afterwards installs its delegate and reports the decided status.
+#[cfg(target_os = "macos")]
+fn request_badge_authorization() {
+	use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+	let (send, decided) = std::sync::mpsc::sync_channel(1);
+	UNUserNotificationCenter::currentNotificationCenter()
+		.requestAuthorizationWithOptions_completionHandler(
+			UNAuthorizationOptions::Alert
+				| UNAuthorizationOptions::Sound
+				| UNAuthorizationOptions::Badge,
+			&block2::RcBlock::new(
+				move |_: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
+					let _ = send.try_send(());
+				},
+			),
+		);
+	let _ = decided.recv();
 }
 
 #[cfg(target_os = "windows")]
@@ -531,7 +556,11 @@ fn notification(alert: &Alert) -> notify_rust::Notification {
 	}
 	// Sound is played independently by the bounded local audio worker.
 	#[cfg(target_os = "linux")]
-	notification.hint(notify_rust::Hint::SuppressSound(true));
+	notification
+		.hint(notify_rust::Hint::DesktopEntry(
+			"cz.viceverse.serein".into(),
+		))
+		.hint(notify_rust::Hint::SuppressSound(true));
 	notification
 }
 
@@ -578,6 +607,30 @@ pub fn debug_activation_check(channel: model::Id) -> model::Id {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn linux_alert_identity_matches_packaged_launcher() {
+		let desktop = include_str!("../../../packaging/linux/serein.desktop");
+		let app_id = desktop
+			.lines()
+			.find_map(|line| line.strip_prefix("StartupWMClass="))
+			.expect("packaged launcher has an application ID");
+		let alert = notification(&Alert {
+			title: "Notification test".into(),
+			body: GENERIC_BODY.into(),
+			image_path: None,
+		});
+		assert!(
+			alert
+				.hints
+				.contains(&notify_rust::Hint::DesktopEntry(app_id.into()))
+		);
+		assert!(
+			desktop
+				.lines()
+				.any(|line| line == "X-GNOME-UsesNotifications=true")
+		);
+	}
 	#[cfg(target_os = "windows")]
 	#[test]
 	fn missing_windows_settings_entry_allows_delivery_but_denials_do_not() {

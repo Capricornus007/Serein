@@ -6,23 +6,10 @@ use model::Id;
 /// Width of the results pane when the window is wide enough to keep the timeline readable.
 pub const PANE_WIDTH: f32 = 420.0;
 const FILTER_WIDTH: f32 = 444.0;
+#[path = "search_date_picker.rs"]
+mod date_picker;
 #[path = "search_filters.rs"]
 mod filters;
-
-fn date_id(value: &str) -> Result<Option<u64>, ()> {
-	if value.is_empty() {
-		return Ok(None);
-	}
-	let format =
-		time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").map_err(|_| ())?;
-	let date = time::Date::parse(value, &format).map_err(|_| ())?;
-	let millis = date.midnight().assume_utc().unix_timestamp_nanos() / 1_000_000;
-	let delta = u64::try_from(millis - 1_420_070_400_000).map_err(|_| ())?;
-	if delta == 0 || delta > (u64::MAX >> 22) {
-		return Err(());
-	}
-	Ok(Some(delta << 22))
-}
 
 #[derive(Default)]
 pub struct SearchUi {
@@ -56,6 +43,14 @@ pub struct SearchUi {
 	pub opening: Option<String>,
 	pub channel_reference: Option<Id>,
 	pub channel_reference_load: Option<Id>,
+	/// Plugin message actions offered in a result's context menu.
+	pub(crate) extension_actions: std::sync::Arc<Vec<crate::extensions_ui::MenuAction>>,
+	/// Plugin message action chosen on a result this frame, with the message it applies to.
+	pub(crate) extension_request: Option<(
+		crate::extensions_ui::MenuAction,
+		String,
+		crate::extensions_ui::MessageTarget,
+	)>,
 }
 
 impl SearchUi {
@@ -95,6 +90,14 @@ impl SearchUi {
 		self.pending_submit = false;
 		self.viewing = None;
 	}
+	/// Closes the search pane and its filter popup and draft, whatever its current state.
+	pub(super) fn close(&mut self) {
+		self.open = false;
+		self.focus = false;
+		self.filters_open = false;
+		self.filter_draft = None;
+		self.pending_submit = false;
+	}
 
 	pub fn toggle(&mut self, pins: bool) -> bool {
 		self.open = !self.open || self.pins != pins;
@@ -126,8 +129,16 @@ impl SearchUi {
 		self.pins
 	}
 	/// Per-frame bookkeeping: Escape closes, navigation resets and closed views cancel requests.
-	pub fn sync(&mut self, ctx: &egui::Context, state: &mut State, commands: &mut Vec<Command>) {
-		if self.open
+	/// `escape_available` is false while a modal above search owns Escape for this frame.
+	pub fn sync(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		escape_available: bool,
+	) {
+		if escape_available
+			&& self.open
 			&& self.filter_draft.is_none()
 			&& self.viewing.is_none()
 			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -467,14 +478,9 @@ impl SearchUi {
 										.map(|channel| (filters::label(&channel.name), channel.id))
 										.collect()
 								} else {
-									users
-										.iter()
-										.filter(|user| {
-											filters::label(&user.name)
-												.to_lowercase()
-												.contains(&typed)
-										})
-										.map(|user| (filters::label(&user.name), user.id))
+									filters::matching_users(&users, &typed)
+										.into_iter()
+										.map(|user| (filters::user_label(user), user.id))
 										.collect()
 								};
 								ui.label(
@@ -551,12 +557,18 @@ impl SearchUi {
 										}
 									});
 								if let Some((label, id)) = chosen {
+									let label = if key == "in" {
+										label
+									} else {
+										self.labels.user_token(label, id, &users)
+									};
 									let query = format!("{}{key}:{label} ", &self.query[..start]);
 									if model::valid_search_query(&query) {
 										self.labels.remember(
 											if key == "in" { "channel" } else { "user" },
 											&label,
 											id,
+											&query,
 										);
 										self.query = query;
 										self.filters_open = false;
@@ -869,7 +881,9 @@ impl SearchUi {
 			ctx.input(|i| i.pointer.interact_pos())
 				.unwrap_or(anchor.center()),
 		);
-		if clicked_outside && !viewing {
+		// A result's menu and its submenus may extend past the popout; pressing an entry there
+		// must reach the menu instead of closing the popout under it.
+		if clicked_outside && !viewing && !egui::Popup::is_any_open(&ctx) {
 			self.open = false;
 		}
 		self.viewer(ui, state, avatars, media.download);
@@ -932,19 +946,6 @@ impl SearchUi {
 			);
 		}
 		if let Some(view) = state.search.as_ref().filter(|view| view.pins) {
-			if view.loading {
-				ui.label(
-					RichText::new(crate::i18n::translate_if_key(
-						if view.pin_before.is_some() {
-							"search-pins-content-loading-older-pins"
-						} else {
-							"search-pins-content-loading-pinned-messages"
-						},
-					))
-					.small()
-					.color(colors.muted),
-				);
-			}
 			if let Some(error) = view.error {
 				ui.label(RichText::new(error).color(colors.danger));
 			}
@@ -970,6 +971,18 @@ impl SearchUi {
 					})
 					.inner
 					.clicked();
+			}
+			// Every pins request clears its page; placeholder cards hold the list's place.
+			if view.loading {
+				result_placeholders(
+					ui,
+					if view.pin_before.is_some() {
+						"search-pins-content-loading-older-pins"
+					} else {
+						"search-pins-content-loading-pinned-messages"
+					},
+					3,
+				);
 			}
 			if let Some(page) = &view.page {
 				egui::ScrollArea::vertical()
@@ -1092,8 +1105,16 @@ impl SearchUi {
 			|| self.wire(state).unwrap_or_default(),
 			|view| view.query.clone(),
 		);
-		let filter_count =
-			model::search_terms(&active_query).map_or(0, |(_, filters)| filters.len());
+		let filter_count = model::search_terms(&active_query).map_or(0, |(_, filters)| {
+			if date_picker::during_date(&active_query).is_some() {
+				1 + filters
+					.iter()
+					.filter(|(key, _)| !matches!(*key, "min_id" | "max_id"))
+					.count()
+			} else {
+				filters.len()
+			}
+		});
 		ui.allocate_ui_with_layout(
 			egui::vec2(ui.available_width(), CHIP_HEIGHT),
 			egui::Layout::left_to_right(egui::Align::Center),
@@ -1176,12 +1197,28 @@ impl SearchUi {
 		}
 		match &view.page {
 			None if view.loading => {
-				design::empty_state(
+				// Every page opens with its first hit's channel heading.
+				// Decorative: the result cards below carry the region's label.
+				crate::skeleton::custom(
 					ui,
-					icons::Icon::Search,
-					&crate::i18n::translate("search-pane-searching"),
-					&crate::i18n::translate("search-pane-looking-for-matching-messages"),
+					"",
+					egui::vec2(ui.available_width(), CHANNEL_HEADING_HEIGHT),
+					|painter, rect, fill| {
+						crate::skeleton::bar(
+							painter,
+							fill,
+							rect.left_top() + egui::vec2(0.0, 4.0),
+							egui::vec2(120.0, 12.0),
+						);
+					},
 				);
+				// As many cards as fit above the pager without scrolling.
+				let count = crate::skeleton::fitting_count(
+					ui.available_height() - PAGER_HEIGHT,
+					RESULT_CARD_HEIGHT + RESULT_GAP,
+					RESULT_GAP,
+				);
+				result_placeholders(ui, "search-pane-searching", count);
 			}
 			None => {}
 			Some(page) => {
@@ -1550,6 +1587,7 @@ impl SearchUi {
 				reply_deleted: false,
 				interaction: None,
 				forwarded: false,
+				forward_origin: None,
 				unsupported: false,
 				extra_content: Default::default(),
 				embeds: hit.embeds.clone(),
@@ -1560,6 +1598,103 @@ impl SearchUi {
 		if preview.content != hit.excerpt {
 			preview.content.clone_from(&hit.excerpt);
 		}
+		// A refreshed page can reuse an ID with different media, such as a now-suppressed embed.
+		if preview.attachments != hit.attachments {
+			preview.attachments.clone_from(&hit.attachments);
+		}
+		if preview.embeds != hit.embeds {
+			preview.embeds.clone_from(&hit.embeds);
+		}
+	}
+	/// Context menu of a result card, opened when `open`: copy its text, link or ID, and run
+	/// plugin message actions on it, as the same message's menu in the conversation offers.
+	/// A result shown only as the preview-limit notice offers no text actions, since its text
+	/// is not loaded.
+	fn result_menu(
+		&mut self,
+		response: &egui::Response,
+		open: bool,
+		state: &State,
+		hit: &model::SearchHit,
+	) {
+		// Only a secondary click opens the menu; a primary click jumps to the message.
+		let popup = egui::Popup::menu(response)
+			.id(egui::Id::unique(("search-result-menu", hit.id)))
+			.at_pointer_fixed()
+			.open_memory(open.then_some(egui::SetOpenCommand::Bool(true)));
+		let text = self.previews.get(&hit.id).map_or_else(
+			|| hit.excerpt.clone(),
+			|message| crate::i18n::message_text(message).into_owned(),
+		);
+		let readable = text != model::PREVIEW_LIMIT_NOTICE;
+		popup.show(|ui| {
+			ui.set_min_width(160.0);
+			if readable && !self.extension_actions.is_empty() {
+				let mut chosen = None;
+				ui.menu_button(
+					crate::i18n::translate("timeline-message-actions-extensions"),
+					|ui| {
+						for action in self.extension_actions.iter() {
+							if ui.button(&action.label).clicked() {
+								chosen = Some(action.clone());
+								ui.close();
+							}
+						}
+					},
+				);
+				if let Some(action) = chosen {
+					self.extension_request = Some((
+						action,
+						text.clone(),
+						crate::extensions_ui::MessageTarget {
+							channel: hit.channel,
+							message: hit.id,
+							author: hit.author.id,
+						},
+					));
+				}
+				ui.separator();
+			}
+			// The selection Copy is offered only for a selection made in this result's text.
+			if readable
+				&& crate::select::has_selection_in(ui.ctx(), response.rect)
+				&& ui
+					.button(crate::i18n::translate("timeline-message-actions-copy"))
+					.clicked()
+			{
+				crate::select::request_copy(ui.ctx());
+				ui.close();
+			}
+			if readable
+				&& ui
+					.button(crate::i18n::translate("message-menu-copy"))
+					.clicked()
+			{
+				ui.ctx().copy_text(text.clone());
+				ui.close();
+			}
+			if let Some(link) = state
+				.channel(hit.channel)
+				.and_then(|channel| crate::markdown::discord_url(channel, Some(hit.id)))
+				&& ui
+					.button(crate::i18n::translate(
+						"timeline-message-actions-copy-message-link",
+					))
+					.clicked()
+			{
+				ui.ctx().copy_text(link);
+				ui.close();
+			}
+			if ui
+				.button(crate::i18n::translate(
+					"timeline-message-actions-copy-message-id",
+				))
+				.clicked()
+			{
+				ui.ctx().copy_text(hit.id.to_string());
+				ui.close();
+			}
+		});
 	}
 	/// Render an individual search hit card with excerpt, author, attachments, and embeds.
 	#[allow(clippy::too_many_arguments)]
@@ -1602,6 +1737,13 @@ impl SearchUi {
 			if response.clicked() && jumpable {
 				*target = Some(hit.id);
 			}
+			// Text and media inside the card take the pointer, so the menu opens from any
+			// secondary click within the card, as on a message in the conversation.
+			let open = ui.rect_contains_pointer(response.rect)
+				&& !egui::Popup::is_any_open(ui.ctx())
+				&& (ui.input(|i| i.pointer.secondary_clicked())
+					|| crate::select::open_menu(ui.ctx()));
+			self.result_menu(response, open, state, hit);
 		}
 		let frame = egui::Frame::new()
 			.fill(if hot { colors.raised } else { colors.base })
@@ -1683,80 +1825,128 @@ impl SearchUi {
 						let id = ui.scope_id().with(("search-spoilers", &hit.excerpt));
 						let mut revealed = ui.data(|data| data.get_temp::<u32>(id).unwrap_or(0));
 						let mut surface = crate::select::Surface::new(ui, "search-result");
-						let source = crate::mentions::MentionSource {
-							state,
-							channel: hit.channel,
-						};
-						let formatted = self.formats.get(hit.id, &hit.excerpt);
-						if self.channel_reference_load.is_none() {
-							self.channel_reference_load =
-								formatted.missing_channel_reference(state, revealed);
-						}
-						formatted.show_search(
-							ui,
-							&mut self.opening,
-							&hit.mentions,
-							Some(&source),
-							profile,
-							(
-								&state.channels,
-								&mut self.channel_reference,
-								&state.guilds,
-								crate::mentions::known_roles(state, hit.channel),
-							),
-							(avatars, state.demo, &mut revealed),
-							&mut surface,
-							query,
-							crate::design::MessageCardSurface::Opaque,
-						);
-						if revealed != 0 {
-							ui.data_mut(|data| data.insert_temp(id, revealed));
-						}
-						if !hit.attachments.is_empty() || !hit.embeds.is_empty() {
-							ui.add_space(4.0);
-							self.shell(hit);
-							let preview = &self.previews[&hit.id];
-							if crate::embeds::has_media_spoilers(preview) {
-								ui.label(
-									RichText::new(crate::i18n::translate(
-										"search-result-card-spoiler-media-open-the-message-to-reveal-it",
-									))
-									.small()
-									.italics()
-									.color(colors.muted),
+						// A forward shows its snapshot behind a rail, as in the conversation.
+						let body = egui::Frame::NONE
+							.inner_margin(egui::Margin {
+								left: if hit.forwarded { 16 } else { 0 },
+								..Default::default()
+							})
+							.show(ui, |ui| {
+								if hit.forwarded {
+									ui.label(
+										RichText::new(crate::i18n::translate(
+											"timeline-show-with-scroll-forwarded",
+										))
+										.size(13.0)
+										.italics()
+										.color(colors.muted),
+									);
+									ui.add_space(4.0);
+								}
+								let source = crate::mentions::MentionSource {
+									state,
+									channel: hit.channel,
+								};
+								let formatted = self.formats.get(hit.id, &hit.excerpt);
+								if self.channel_reference_load.is_none() {
+									self.channel_reference_load =
+										formatted.missing_channel_reference(state, revealed);
+								}
+								formatted.show_search(
+									ui,
+									&mut self.opening,
+									&hit.mentions,
+									Some(&source),
+									profile,
+									(
+										&state.channels,
+										&mut self.channel_reference,
+										&state.guilds,
+										crate::mentions::known_roles(state, hit.channel),
+									),
+									(avatars, state.demo, &mut revealed),
+									&mut surface,
+									query,
+									crate::design::MessageCardSurface::Opaque,
 								);
-							} else {
-								if !preview.attachments.is_empty() {
-									crate::attachments::show(
+								if revealed != 0 {
+									ui.data_mut(|data| data.insert_temp(id, revealed));
+								}
+								// A shell from an earlier page must not keep feeding the viewer media this hit lost.
+								if hit.attachments.is_empty() && hit.embeds.is_empty() {
+									self.previews.remove(&hit.id);
+								}
+								if !hit.attachments.is_empty() || !hit.embeds.is_empty() {
+									ui.add_space(4.0);
+									self.shell(hit);
+									let preview = &self.previews[&hit.id];
+									if crate::embeds::has_media_spoilers(preview) {
+										ui.label(
+											RichText::new(crate::i18n::translate(
+												"search-result-card-spoiler-media-open-the-message-to-reveal-it",
+											))
+											.small()
+											.italics()
+											.color(colors.muted),
+										);
+									} else {
+										if !preview.attachments.is_empty() {
+											crate::attachments::show(
+												ui,
+												preview,
+												avatars,
+												&mut self.viewing,
+												&mut self.opening,
+												media.download,
+												media.audio,
+												media.video,
+												state.demo,
+												&mut surface,
+												crate::design::MessageCardSurface::Opaque,
+											);
+										}
+										if !preview.embeds.is_empty()
+											&& let Some(gif) = crate::embeds::show(
+												ui,
+												preview,
+												&mut self.formats,
+												avatars,
+												&mut self.opening,
+												media.download,
+												media.audio,
+												profile,
+												state,
+												crate::design::MessageCardSurface::Opaque,
+												false,
+											) {
+											media.download.gif_favorite_request = Some(gif);
+										}
+									}
+								}
+								if hit.forwarded
+									&& let Some(origin) = &hit.forward_origin
+								{
+									ui.add_space(4.0);
+									if let Some(link) = crate::forwarding::origin(
 										ui,
-										preview,
+										state,
+										hit.id,
+										origin,
 										avatars,
-										&mut self.viewing,
-										&mut self.opening,
-										media.download,
-										media.audio,
-										media.video,
 										state.demo,
 										&mut surface,
-										crate::design::MessageCardSurface::Opaque,
-									);
-								}
-								if !preview.embeds.is_empty()
-									&& let Some(gif) = crate::embeds::show(
-										ui,
-										preview,
-										&mut self.formats,
-										avatars,
-										&mut self.opening,
-										media.download,
-										profile,
-										state,
-										crate::design::MessageCardSurface::Opaque,
-										false,
 									) {
-									media.download.gif_favorite_request = Some(gif);
+										self.opening = Some(link);
+									}
 								}
-							}
+							});
+						if hit.forwarded {
+							let rect = body.response.rect;
+							let rail = egui::Rect::from_min_max(
+								rect.min,
+								egui::pos2(rect.left() + 3.0, rect.bottom()),
+							);
+							ui.painter().rect_filled(rail, 2.0, colors.selected);
 						}
 						surface.finish(ui);
 					});
@@ -2006,6 +2196,28 @@ fn hairline(ui: &mut egui::Ui) {
 		egui::Stroke::new(1.0, colors.border),
 	);
 }
+/// Height of [`channel_heading`] above a group of results.
+const CHANNEL_HEADING_HEIGHT: f32 = 20.0;
+/// A [`SearchUi::result_card`] with a one-line excerpt: 40px avatar, author row and text.
+const RESULT_CARD_HEIGHT: f32 = 65.0;
+/// Results and pins are spaced like this.
+const RESULT_GAP: f32 = 8.0;
+
+/// Placeholder result cards while a search or pins page loads, labelled by locale `key`.
+fn result_placeholders(ui: &mut egui::Ui, key: &str, count: usize) {
+	crate::skeleton::cards(
+		ui,
+		&crate::i18n::translate(key),
+		crate::skeleton::Card {
+			height: RESULT_CARD_HEIGHT,
+			avatar: 40.0,
+			gap: RESULT_GAP,
+			lines: 0,
+		},
+		count,
+	);
+}
+
 /// Section heading above a result: where the message lives, and its thread parent or category.
 fn channel_heading(ui: &mut egui::Ui, state: &State, channel: &model::Channel) {
 	let colors = design::palette(ui);
@@ -2023,7 +2235,7 @@ fn channel_heading(ui: &mut egui::Ui, state: &State, channel: &model::Channel) {
 			)
 		});
 	ui.allocate_ui_with_layout(
-		egui::vec2(ui.available_width(), 20.0),
+		egui::vec2(ui.available_width(), CHANNEL_HEADING_HEIGHT),
 		egui::Layout::left_to_right(egui::Align::Center),
 		|ui| {
 			ui.spacing_mut().item_spacing.x = 6.0;
@@ -2088,7 +2300,7 @@ mod tests {
 					..Default::default()
 				},
 				|ui| {
-					view.sync(&ctx, &mut state, &mut commands);
+					view.sync(&ctx, &mut state, &mut commands, true);
 					view.header_input(ui, &mut state, &mut commands);
 				},
 			)
@@ -2162,14 +2374,14 @@ mod tests {
 			.clone();
 		original.name = "123".into();
 		let mut labels = filters::Labels::default();
-		labels.remember("channel", "123", original.id);
+		labels.remember("channel", "123", original.id, "");
 		let other_old = state
 			.channels
 			.iter()
 			.find(|entry| entry.guild == original.guild && entry.id != original.id)
 			.unwrap()
 			.id;
-		labels.remember("channel", "old-only", other_old);
+		labels.remember("channel", "old-only", other_old, "");
 		let mut selected = original.clone();
 		selected.id = Id(800);
 		selected.guild = Some(Id(700));
@@ -2221,7 +2433,7 @@ mod tests {
 		state.selected = Some(target.id);
 		state.channels.push(target);
 		let mut labels = filters::Labels::default();
-		labels.remember("channel", "123", original.id);
+		labels.remember("channel", "123", original.id, "");
 		for denied_history in [false, true] {
 			state
 				.channels
@@ -2268,7 +2480,7 @@ mod tests {
 		assert!(!view.focus);
 	}
 	fn run(ui: &mut egui::Ui, view: &mut SearchUi, state: &mut State, commands: &mut Vec<Command>) {
-		view.sync(ui.ctx(), state, commands);
+		view.sync(ui.ctx(), state, commands, true);
 		if view.open {
 			if !view.pins {
 				view.header_input(ui, state, commands);
@@ -2295,6 +2507,8 @@ mod tests {
 				gateway_connected: true,
 				selected: Some(Id(1)),
 				channels: vec![model::Channel {
+					user_limit: None,
+					slowmode: 0,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -2401,6 +2615,7 @@ mod tests {
 							name: "Synthetic".into(),
 							avatar: None,
 							discriminator: 0,
+							username: None,
 							primary_guild: None,
 							cosmetics: None,
 						},
@@ -2408,6 +2623,8 @@ mod tests {
 						excerpt: "Synthetic pinned message".into(),
 						attachments: vec![],
 						embeds: vec![],
+						forwarded: false,
+						forward_origin: None,
 					}],
 					total: 1,
 					partial: continuation.is_some(),
@@ -2600,6 +2817,8 @@ mod tests {
 				..State::default()
 			};
 			state.channels.push(model::Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -2671,6 +2890,8 @@ mod tests {
 	#[test]
 	fn search_results_resolve_payload_mentions_and_queue_unknown_channels() {
 		let channel = model::Channel {
+			user_limit: None,
+			slowmode: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,
@@ -2691,6 +2912,7 @@ mod tests {
 			name: "Mentioned".into(),
 			avatar: None,
 			discriminator: 0,
+			username: None,
 			primary_guild: None,
 			cosmetics: None,
 		};
@@ -2710,6 +2932,8 @@ mod tests {
 				url: Some("https://example.com/source".into()),
 				..model::Embed::default()
 			}],
+			forwarded: false,
+			forward_origin: None,
 		};
 		let ctx = egui::Context::default();
 		let mut view = SearchUi {

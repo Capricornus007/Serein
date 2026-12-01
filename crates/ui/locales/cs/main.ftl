@@ -51,10 +51,13 @@ general-start-minimized = Spustit minimalizovaně
 general-start-minimized-description = Spustí se na pozadí, aby vám nepřekážel.
 general-startup-unavailable = Automatické spuštění je dostupné ve Windows a macOS.
 general-window = Okno
-general-hide-decorations = Skrýt dekorace okna
-general-hide-decorations-description = Odebere systémový titulní pruh a okraje. K přesunu, změně velikosti nebo zavření použijte správce oken.
+general-hide-decorations = Bez záhlaví okna
+general-hide-decorations-description = Pro dlaždicové správce oken: odebere všechna záhlaví a okraje včetně záhlaví Serein. K přesunu, změně velikosti nebo zavření použijte správce oken.
+general-custom-title-bar = Vlastní záhlaví okna
+general-custom-title-bar-description = Nahradí systémový titulní pruh záhlavím Serein ve stylu GTK 4.
 general-hide-title-bar = Skrýt titulní pruh Sereinu
 general-hide-title-bar-description = Místo něj použije systémový titulní pruh a tlačítka okna.
+general-hide-title-bar-driver-required = Vyžadováno ve Windows s Intel OpenGL, aby obsah okna správně lícoval s jeho rámem.
 general-keep-menu-bar = Ponechat Serein v řádku nabídek
 general-keep-system-tray = Ponechat Serein v oznamovací oblasti
 general-menu-bar-description = Zavřením okna zůstane Serein v řádku nabídek. Ukončíte ho z jeho nabídky.
@@ -63,8 +66,18 @@ general-windows-tray-description = Zavřením okna zůstane Serein v oznamovací
 general-tray-unavailable = Oznamovací oblast není na této platformě dostupná.
 general-graphics = Grafika
 general-render-with = Vykreslovat pomocí
+general-graphics-api = Grafické API
+general-graphics-api-description = Projeví se po restartu Sereinu. Pokud vybrané API nedokáže vykreslit okno, použije se automatický výběr.
+general-graphics-api-env-override = API pro toto spuštění určuje WGPU_BACKEND. Pro použití tohoto nastavení odeberte proměnnou prostředí.
 general-gpu-restart = Projeví se při příštím spuštění Sereinu.
 general-gpu-current-prefix = Aktuálně vykresluje
+general-steady-refresh-rate = Stálá obnovovací frekvence
+general-steady-refresh-rate-description = Dokud je Serein aktivním oknem, vykresluje na obnovovací frekvenci displeje, takže monitory s proměnlivou obnovovací frekvencí (VRR, G-SYNC, FreeSync) mohou držet jednu frekvenci a neblikat. Spotřebovává více energie.
+steady-refresh-prompt-title = Zjištěn displej s G-SYNC
+steady-refresh-prompt-body = Serein překresluje jen tehdy, když se něco změní, a displej s G-SYNC proto může blikat, dokud je Serein aktivním oknem. Stálá obnovovací frekvence tomu zabrání vykreslováním na obnovovací frekvenci displeje, spotřebuje ale více energie. Zapnout ji?
+steady-refresh-prompt-turn-on = Zapnout
+steady-refresh-prompt-keep-off = Ne, děkuji
+steady-refresh-prompt-settings = Později to můžete změnit v Nastavení v části { $page } > { $group }.
 gpu-automatic = Automaticky
 gpu-high-performance = Vysoký výkon
 gpu-power-saving = Úspora energie
@@ -83,6 +96,10 @@ your-account = Váš účet
 reconnecting = Obnovování připojení…
 hide-chat = Skrýt chat
 show-chat = Zobrazit chat
+settings-text-sizes = Velikost textu
+settings-text-size-chat = Zprávy v chatu
+settings-text-size-channels = Seznam kanálů
+settings-text-size-members = Seznam členů
 search-conversation = Hledat v této konverzaci
 show-member-list = Zobrazit seznam členů
 pinned-messages = Připnuté zprávy
@@ -302,7 +319,14 @@ attachments-media-menu-unavailable-for-synthetic-attachments = Nedostupné pro s
 # Context: open_original
 attachments-open-original-open-original = Otevřít originál…
 # Context: pending_card
+attachments-mark-spoiler = Označit přílohu jako spoiler
+attachments-remove-spoiler = Zrušit označení spoileru
+attachments-spoiler-label = Spoiler
 attachments-pending-card-remove-attachment = Odstraňte přílohu
+# Context: pending_viewer
+attachments-pending-viewer-full-size-unavailable = Náhled v plné velikosti není k dispozici
+attachments-pending-viewer-loading = Načítání obrázku…
+attachments-pending-viewer-close = Zavřít (Esc)
 attachments-loading-card-preparing = Připravuje se…
 # Context: show_status
 attachments-show-status-cancel-download = Zrušit stahování
@@ -316,6 +340,20 @@ attachments-viewer-cancel = Zrušit
 attachments-viewer-downloads-are-disabled-for-synthetic-attachments = U syntetických příloh je stahování zakázáno
 # Context: viewer
 attachments-viewer-open-in-browser = Otevřít v prohlížeči
+# Context: viewer
+attachments-viewer-zoom-in = Přiblížit
+# Context: viewer
+attachments-viewer-more = Další
+# Context: viewer
+attachments-viewer-copy-media-link = Kopírovat odkaz na médium
+# Context: viewer
+attachments-viewer-view-details = Zobrazit podrobnosti
+# Context: viewer
+attachments-viewer-filename = Název souboru
+# Context: viewer
+attachments-viewer-size = Velikost
+# Context: viewer
+attachments-viewer-copy-attachment-id = Kopírovat ID přílohy
 # Context: viewer
 attachments-viewer-scroll-to-zoom-drag-to-pan-double-click-to-reset = Posunutím zvětšíte · Přetažením posunete · Dvojitým kliknutím resetujete
 
@@ -398,6 +436,15 @@ message-request-title = Žádost o zprávu
 ## crates/ui/src/channel_menu.rs
 # Context: context
 channel-menu-context-add-to-favorites = Přidat do oblíbených
+channel-menu-context-remove-from-channel-list = Odebrat ze seznamu kanálů
+channel-menu-context-add-to-channel-list = Přidat do seznamu kanálů
+channel-browser-title = Procházet kanály
+channel-browser-subtitle = Vyber, které kanály se zobrazí v seznamu kanálů.
+channel-browser-show-all-channels = Zobrazit všechny kanály
+channel-browser-search = Hledat kanály
+channel-browser-follow-category = Sledovat kategorii
+channel-browser-saving = Ukládání…
+channel-browser-unavailable = Nastavení seznamu kanálů teď není k dispozici.
 # Context: context
 channel-menu-context-copy-channel-id = Kopírovat ID kanálu
 # Context: context
@@ -1648,22 +1695,14 @@ main-restoring-screen-use-a-different-account = Použijte jiný účet
 main-restoring-screen-welcome-back = Vítejte zpět
 # Context: sign_in_accounts
 main-sign-in-accounts-saved-accounts = Uložené účty
-# Context: sign_in_consent
-main-sign-in-consent-i-own-this-account-and-authorize-this-session = Vlastním tento účet a autorizuji tuto relaci.
-# Context: sign_in_consent
-main-sign-in-consent-passwords-and-2fa-stay-on-discord-s-own-login-page = Hesla a 2FA zůstávají na vlastní přihlašovací stránce Discordu; ve vašem úložišti pověření OS je zachován pouze token relace.
 # Context: sign_in_disclosures
 main-sign-in-disclosures-about-serein = O Serein
 # Context: sign_in_disclosures
 main-sign-in-disclosures-connect-with-this-token = Spojte se s tímto tokenem
 # Context: sign_in_disclosures
-main-sign-in-disclosures-for-owners-who-already-hold-a-valid-discord-session-token = Pro vlastníky, kteří již mají platný token relace Discord, například z jiné přihlášené instalace Serein. Hesla a 2FA se zde nikdy nepoužívají; to zcela obchází hostovanou přihlašovací stránku Discordu.
-# Context: sign_in_disclosures
 main-sign-in-disclosures-forget-saved-login = Zapomeňte uložené přihlašovací údaje
 # Context: sign_in_disclosures
 main-sign-in-disclosures-session-token = Token relace
-# Context: sign_in_disclosures
-main-sign-in-disclosures-sign-in-with-a-session-token = Přihlaste se pomocí tokenu relace
 # Context: sign_in_header
 main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = Pokračujte s uloženým účtem nebo se přihlaste pomocí jiného.
 # Context: sign_in_header
@@ -1697,6 +1736,8 @@ markdown-confirm-external-link-cancel = Zrušit
 markdown-confirm-external-link-open-external-link = Otevřít externí odkaz?
 # Context: confirm_external_link
 markdown-confirm-external-link-open-in-browser = Otevřít v prohlížeči
+# Context: confirm_external_link
+markdown-confirm-external-link-only-the-start-fits = Do odkazu se vejde jen začátek této zprávy; zbytek se neodešle. Cíl se otevře ve výchozím prohlížeči.
 # Context: confirm_external_link
 markdown-confirm-external-link-this-destination-opens-in-your-default-browser = Tento cíl se otevře ve vašem výchozím prohlížeči.
 # Context: show_emoji
@@ -2076,8 +2117,6 @@ profile-edit-show-you-have-unsaved-changes = Máte neuložené změny.
 profiles-activity-card-activity-options = Možnosti aktivity
 # Context: activity_card
 profiles-activity-card-copy-activity = Kopírovat aktivitu
-# Context: activity_card
-profiles-activity-card-listening-to-spotify = Poslouchá Spotify
 # Context: activity_row
 profiles-activity-row-show = Zobrazit
 # Context: activity_verb
@@ -2132,6 +2171,7 @@ profiles-more-menu-unblock = Odblokovat
 profiles-more-menu-unmute = Zrušit ztlumení
 # Context: role_chips
 profiles-role-chips-show-remaining-roles = Zobrazit zbývající role
+profiles-role-chips-add-role = Přidat roli
 # Context: server_tag
 profiles-server-tag-server = server
 # Context: server_tag
@@ -2265,6 +2305,12 @@ screen-body-include-the-pointer-in-the-shared-video = Zahrnout ukazatel do sdíl
 # Context: body
 screen-body-quality = Kvalitní
 # Context: body
+screen-body-source = Zdroj
+# Context: body
+screen-preview-paused-title = Váš stream stále běží!
+# Context: body
+screen-preview-paused-body = Náhled jsme pozastavili, abychom šetřili prostředky.
+# Context: body
 screen-body-quality-selection-does-not-require-nitro = Výběr kvality nevyžaduje Nitro.
 # Context: body
 screen-body-refresh = Obnovit
@@ -2276,6 +2322,8 @@ screen-body-send-what-your-mac-plays-along-with-the-screen-serein = Odesílejte,
 screen-body-share-sound-from-other-apps-even-when-sharing-one-window = Sdílejte zvuk z jiných aplikací, i když sdílíte jedno okno. Serein vlastní zvuk je vynechán.
 # Context: body
 screen-body-share-system-audio = Sdílejte systémový zvuk
+# Context: body
+screen-body-share-the-shared-apps-sound-or-other-apps-for-a-screen = Sdílejte zvuk sdílené aplikace, nebo při sdílení obrazovky zvuk všech ostatních aplikací. Serein vlastní zvuk je vynechán.
 # Context: body
 screen-body-show-cursor = Zobrazit kurzor
 # Context: body
@@ -2406,8 +2454,6 @@ search-pane-close = Zavřít
 search-pane-hide-matching-text-highlight = Skrýt zvýraznění shodného textu
 # Context: pane
 search-pane-indexing-is-incomplete-results-may-be-missing = Indexování je neúplné; výsledky mohou chybět.
-# Context: pane
-search-pane-looking-for-matching-messages = Hledání odpovídajících zpráv.
 # Context: pane
 search-pane-messages-are-unavailable-while-disconnected-or-without-channel-access = Zprávy nejsou dostupné, pokud jste odpojeni nebo nemáte přístup ke kanálu.
 # Context: pane
@@ -3016,6 +3062,7 @@ server-menu-header-reconnect-to-manage-this-server = Chcete-li tento server spra
 server-menu-header-server-menu = Nabídka serveru
 # Context: leave_item
 server-menu-leave-item-leave-server = Opustit server
+server-menu-copy-id-item-copy-server-id = Kopírovat ID serveru
 # Context: read_item
 server-menu-read-item-mark-as-read = Označit jako přečtené
 # Context: all_read_item
@@ -3095,6 +3142,7 @@ server-roles-list-default-permissions-everyone-applies-to-all-server-members = V
     @všichni · platí pro všechny členy serveru
 # Context: list
 server-roles-list-delete-role = Smazat roli
+server-roles-list-copy-role-id = Kopírovat ID role
 # Context: list
 server-roles-list-edit-role = Upravit roli
 # Context: list
@@ -3467,12 +3515,6 @@ settings-activity-reading-programs = Načítání spuštěných programů…
 settings-activity-no-matching-programs = Neběží žádné odpovídající programy.
 # Context: activity_settings
 settings-activity-add-game = Přidat hru
-# Context: appearance_menu
-settings-appearance-menu-display = Zobrazit
-# Context: appearance_menu
-settings-appearance-menu-mode = Režim
-# Context: appearance_menu
-settings-appearance-menu-theme = Téma
 # Context: appearance_settings
 settings-appearance-settings-accent = Přízvuk
 # Context: appearance_settings
@@ -3530,9 +3572,6 @@ settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-st
 settings-storage-page-serein-does-not-collect-telemetry-or-upload-diagnostics-discord-retains = Serein neshromažďuje telemetrii ani nenahrává diagnostiku. Discord uchovává data na straně služeb podle svých vlastních zásad.
 # Context: storage_page
 settings-storage-page-your-privacy = Vaše soukromí
-settings-storage-page-saved-login = Uložené přihlášení
-settings-storage-page-plaintext-login = Ukládat přihlášení jako prostý text bez klíčenky
-settings-storage-page-plaintext-login-description = Použije se jen tehdy, když nefunguje žádná klíčenka systému (GNOME Keyring, KWallet, Klíčenka ani Správce přihlašovacích údajů). Token se uloží nešifrovaně do soukromého souboru ve složce dat Sereinu, kde ho může přečíst kdokoli s přístupem k vašemu uživatelskému účtu. Vypnutím se tyto soubory smažou.
 # Context: cosmetic_settings
 settings-cosmetics = Kosmetika profilu
 # Context: cosmetic_settings
@@ -3604,6 +3643,8 @@ slash-commands-composer-choose-a-different-command = zvolte jiný příkaz
 slash-commands-composer-command-unavailable-your-arguments-are-kept = Příkaz nedostupný. Vaše argumenty jsou zachovány.
 # Context: footer
 slash-commands-footer-refresh-application-commands = Obnovit příkazy aplikace
+# Context: list
+slash-commands-list-loading-application-commands = Načítání příkazů aplikací…
 
 ## crates/ui/src/stickers.rs
 # Context: message
@@ -3876,6 +3917,10 @@ timeline-message-actions-delete-message = Smazat zprávu…
 timeline-message-actions-edit-message = Upravit zprávu
 # Context: message_actions
 timeline-message-actions-extensions = Rozšíření
+# Context: menu
+extensions-ui-menu-group-user = Uživatel
+# Context: menu
+extensions-ui-menu-group-conversation = Konverzace
 # Context: message_actions
 timeline-message-actions-forward = Přeposlat
 # Context: message_actions
@@ -3926,6 +3971,8 @@ timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again =
 timeline-show-with-scroll-loading-messages = Načítání zpráv…
 # Context: show_with_scroll
 timeline-show-with-scroll-message-deleted = Zpráva smazána
+# Context: show_with_scroll
+timeline-show-with-scroll-message-blocked = Blokovaná zpráva
 # Context: show_with_scroll
 timeline-show-with-scroll-message-history-is-unavailable-with-current-permission-information = Historie zpráv není s aktuálními informacemi o oprávnění k dispozici.
 # Context: show_with_scroll
@@ -4098,6 +4145,10 @@ verification-show-one-quick-check = Jedna rychlá kontrola
 verification-show-verification-required = Vyžaduje se ověření
 # Context: show
 verification-show-verify = Ověřte
+# Context: show
+verification-show-safer-in-the-official-discord-app = Bezpečnější je dokončit tuto kontrolu v oficiální aplikaci Discord. Po kontrole vyřešené v Sereinu může Discord u novějších účtů vyžadovat ověření telefonního čísla.
+# Context: show
+verification-show-open-discord = Otevřít Discord
 
 ## crates/ui/src/video.rs
 # Context: show_player
@@ -4154,8 +4205,6 @@ voice-device-combo-device-unavailable = Zařízení není k dispozici
 voice-device-default = Výchozí nastavení systému
 # Context: frame
 voice-frame-open-voice = Otevřený hlas
-# Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% je původní úroveň. Vyšší úrovně mohou zkreslit.
 # Context: labels
 voice-labels-choose-camera = Vyberte fotoaparát
 # Context: live_badge
@@ -4261,12 +4310,6 @@ voice-voice-participant-muted-by-server = Ztlumeno serverem
 # Context: voice_participant
 voice-voice-participant-muted-for-you-on-this-device = Ztlumeno pro vás na tomto zařízení
 # Context: voice_popup_content
-voice-voice-popup-content-choose-an-algorithm-in-all-voice-settings = Vyberte si algoritmus ve všech nastaveních hlasu.
-# Context: voice_popup_content
-voice-voice-popup-content-deafen-turns-off-incoming-audio-and-mutes-your-microphone-with = Deafen vypne příchozí zvuk a ztlumí vám mikrofon.
-# Context: voice_popup_content
-voice-voice-popup-content-hold-your-configured-shortcut-when-you-want-to-speak = Když chcete mluvit, podržte nakonfigurovanou zkratku.
-# Context: voice_popup_content
 voice-voice-popup-content-install-a-voice-enabled-build-to-use-these-controls = Chcete-li používat tyto ovládací prvky, nainstalujte sestavení s podporou hlasu.
 # Context: voice_popup_content
 voice-voice-popup-content-microphone = Mikrofon
@@ -4314,6 +4357,10 @@ voice-voice-processing-controls-only-transmit-sound-above-this-level-lower-value
 voice-voice-processing-controls-open-microphone-mute-and-push-to-talk-still-apply = Otevřete mikrofon. Stále platí ztlumení a Push to talk.
 # Context: voice_processing_controls
 voice-voice-processing-controls-push-to-talk = Push to talk
+# Context: voice_processing_controls
+voice-voice-processing-controls-confirm-before-switching-calls = Potvrdit před přepnutím hovorů
+# Context: voice_processing_controls
+voice-voice-processing-controls-ask-before-leaving-your-current-call-to-join-another = Zeptat se před opuštěním aktuálního hovoru kvůli připojení k jinému.
 # Context: voice_processing_controls
 voice-voice-processing-controls-reduce-speaker-audio-picked-up-by-your-microphone = Snižte zvuk reproduktoru zachycovaný vaším mikrofonem.
 # Context: voice_processing_controls
@@ -4586,6 +4633,7 @@ public-upload-error-conversation = Před veřejným nahráním se vraťte do pů
 public-upload-error-selection = Výběr se změnil; před veřejným nahráním znovu zkontrolujte soubor
 public-upload-error-missing = Před veřejným nahráním znovu vyberte soubor
 
+message-preview-limit = Tato zpráva překračuje limit nativního rozvržení textu.
 voice-call-moved-to-another-client = Relace hovoru na tomto zařízení byla nahrazena
 
 # Synchronizované oblíbené GIFy (neoficiální nastavení účtu).
@@ -4691,6 +4739,11 @@ profiles-board-empty = No games on this board yet.
 profiles-board-show-more = Show more
 profiles-board-show-less = Show less
 profiles-activity-empty = Žádná sdílená aktivita.
+profiles-in-voice-server = na serveru { $server }
+profiles-in-voice-join = Připojit se
+profiles-in-voice-joined = V tomto hlasovém kanálu už jste.
+profiles-in-voice-failed = Nejprve zavřete neúspěšný hovor a pak se připojte znovu.
+profiles-in-voice-unavailable = K tomuto hlasovému kanálu se teď nemůžete připojit.
 profiles-mutuals-empty = Nothing to show here.
 
 reading-double-click-reaction = Double-click reaction
@@ -4959,6 +5012,7 @@ profiles-status-clear = Vymazat stav
 send-throttled-title = Hola hola, moc pálivé
 send-throttled-body = Posíláte zprávy příliš rychle!
 send-throttled-dismiss = Vstoupit do zóny klidu
+slowmode-enabled = Pomalý režim je zapnutý
 profiles-private-profile = Soukromý profil
 profiles-private-notice = Profil uživatele { $name } je soukromý, takže některé informace jsou skryté. Pošlete žádost o přátelství, abyste viděli víc.
 settings-cosmetics-name-styles = Styly jmen
@@ -4977,3 +5031,68 @@ new-message-hint = Přidejte přátele a začněte přímou zprávu nebo skupinu
 new-message-no-people-found = Nikdo neodpovídá hledání.
 new-message-create = Vytvořit zprávu
 new-message-cancel = Zrušit
+
+## Zkratky pro oznámení a časové značky v editoru zpráv
+mention-shortcut-silent = @silent — odeslat bez push oznámení
+mention-shortcut-time = @time — vybrat časovou značku
+message-silent-indicator = Tichá zpráva
+message-silent-hint = Push oznámení a oznámení na ploše jsou potlačena. Odznaky zmínek zůstávají.
+timestamp-picker-title = Vložit časovou značku
+timestamp-picker-date = Datum (RRRR-MM-DD)
+timestamp-picker-clock = Čas (HH:MM:SS)
+timestamp-picker-offset = Posun vůči UTC (±HH:MM)
+timestamp-picker-offset-hint = Výchozí hodnota je váš aktuální místní posun. Upravte ji pro jiné časové pásmo nebo změnu letního času.
+timestamp-picker-format = Formát zobrazení
+timestamp-picker-invalid = Zadejte platné datum, čas a posun vůči UTC.
+timestamp-picker-rejected = Koncept se změnil nebo se časová značka nevejde. Zrušte dialog a zkuste to znovu.
+timestamp-picker-cancel = Zrušit
+timestamp-picker-insert = Vložit
+timestamp-style-default = Výchozí datum a čas
+timestamp-style-t = Krátký čas
+timestamp-style-long-time = Čas se sekundami
+timestamp-style-d = Krátké datum
+timestamp-style-long-date = Dlouhé datum
+timestamp-style-f = Datum a čas
+timestamp-style-full = Úplné datum a čas
+timestamp-style-relative = Relativní čas
+timestamp-style-short-date-time = Krátké datum a čas
+timestamp-style-short-date-seconds = Krátké datum a čas se sekundami
+# Context: moderation
+moderation-menu-timeout = Oddechový čas pro { $name }
+# Context: moderation
+moderation-menu-kick = Vyhodit { $name }
+# Context: moderation
+moderation-menu-ban = Zabanovat { $name }
+# Context: moderation
+moderation-timeout-detail = Do konce oddechového času nemůže psát zprávy, reagovat ani se připojovat k hlasovým kanálům.
+# Context: moderation
+moderation-kick-detail = Může se znovu připojit pomocí nové pozvánky.
+# Context: moderation
+moderation-ban-detail = Nemůže se znovu připojit, dokud ban nezrušíte.
+# Context: moderation
+moderation-duration-60-seconds = 60 sekund
+# Context: moderation
+moderation-remove-timeout = Zrušit oddechový čas
+# Context: moderation
+moderation-delete-history = Smazat historii zpráv
+# Context: moderation
+moderation-delete-none = Nic nemazat
+# Context: moderation
+moderation-delete-hour = Poslední hodina
+# Context: moderation
+moderation-delete-day = Posledních 24 hodin
+# Context: moderation
+moderation-delete-week = Posledních 7 dní
+# Context: moderation
+moderation-confirm-timeout = Oddechový čas
+# Context: moderation
+moderation-confirm-ban = Zabanovat
+
+## crates/ui/src/interface_ui.rs
+# Context: interface_tree
+interface-ui-empty = Tento zásuvný modul zatím nemá co zobrazit.
+
+group-add-title = Přidat přátele do soukromé konverzace
+group-add-subtitle = Vyberte přítele, kterého chcete přidat do této skupiny.
+group-add-full = Tato skupina dosáhla limitu 10 osob.
+group-add-confirm = Přidat přítele

@@ -35,13 +35,24 @@ pub(crate) fn insert(
 	remaining: usize,
 	editing: bool,
 ) -> Option<usize> {
+	let limit = composer_limit(draft, editing);
+	insert_with_limit(draft, text, range, remaining, limit)
+}
+
+pub(crate) fn insert_with_limit(
+	draft: &mut String,
+	text: &str,
+	range: Option<egui::text::CCursorRange>,
+	remaining: usize,
+	limit: usize,
+) -> Option<usize> {
 	let count = draft.chars().count();
 	let (start, end) = range.map_or((count, count), |range| {
 		let range = range.as_sorted_char_range();
 		(range.start.0.min(count), range.end.0.min(count))
 	});
 	let inserted = text.chars().count();
-	if count - (end - start) + inserted > composer_limit(draft, editing) {
+	if count - (end - start) + inserted > limit {
 		return None;
 	}
 	let byte_start = draft
@@ -94,7 +105,8 @@ pub(crate) fn complete_shortcode(
 		return None;
 	}
 	let name = &prefix[start + 1..];
-	if !(2..=64).contains(&name.chars().count()) {
+	// Discord's one-letter names (`:x:`, `:v:`, `:m:`) convert like any other.
+	if !(1..=64).contains(&name.chars().count()) {
 		return None;
 	}
 	let emoji =
@@ -142,6 +154,35 @@ pub(crate) fn discord_names() -> &'static [(&'static str, &'static str, &'static
 			})
 			.collect()
 	})
+}
+
+/// Catalog index by Unicode text or Discord name, for frecency keys synced from the account.
+fn catalog_index(key: &str) -> Option<usize> {
+	static INDEX: OnceLock<std::collections::HashMap<&'static str, usize>> = OnceLock::new();
+	INDEX
+		.get_or_init(|| {
+			let mut index = std::collections::HashMap::new();
+			for (position, ((text, _), (_, primary, aliases))) in
+				standard().iter().zip(discord_names()).enumerate()
+			{
+				for key in [*text, *primary].into_iter().chain(aliases.split(',')) {
+					index.entry(key).or_insert(position);
+				}
+			}
+			index
+		})
+		.get(key)
+		.copied()
+}
+
+/// The account frecency key: a custom emoji id or, unverified, the Discord name.
+fn frecency_key(used: Used) -> Option<String> {
+	match used {
+		Used::Custom(id) => Some(id.0.to_string()),
+		Used::Unicode(index) => discord_names()
+			.get(index)
+			.map(|(_, name, _)| (*name).to_owned()),
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -309,6 +350,9 @@ impl CustomMatches {
 	}
 }
 
+/// One row of the picker's frequently used emoji.
+const FAVORITES: usize = 8;
+
 /// Home tiles warmed while the GIF button is hovered: about the rows visible when it opens.
 const GIF_WARM_TILES: usize = 8;
 
@@ -362,6 +406,14 @@ fn preload_gifs(
 	}
 }
 
+/// One emoji in the usage ranking: a catalog index or a custom emoji id, so the list stays
+/// `Copy` and the reaction and composer pickers can share it every frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Used {
+	Unicode(usize),
+	Custom(Id),
+}
+
 pub(crate) struct Picker {
 	/// Lock custom emoji that need Nitro instead of offering them through image sharing.
 	pub hide_nitro_emojis: bool,
@@ -369,8 +421,8 @@ pub(crate) struct Picker {
 	pub preload: bool,
 	stickers: crate::stickers::Browser,
 	reaction: Option<(Target, egui::Rect, egui::Id)>,
-	// ponytail: session-only Unicode usage; persist if cross-launch favorites are needed.
-	frequent: Vec<(usize, u32)>,
+	// ponytail: session-only usage; persist if cross-launch favorites are needed.
+	frequent: Vec<(Used, u32)>,
 	open: bool,
 	pending_open: bool,
 	focus: bool,
@@ -540,22 +592,33 @@ impl Picker {
 	pub(crate) fn preview(&mut self) {
 		self.pending_open = true;
 	}
-	/// Fixture-only: open the GIFs tab at `section` (`""`, `favorites`, `trending` or a query).
+	/// Fixture-only: open the GIFs tab at `section` (`""`, `favorites`, `favorites:<query>`,
+	/// `trending` or a query).
 	#[cfg(any(test, feature = "demo"))]
 	pub(crate) fn preview_gifs(&mut self, section: &str) {
 		self.pending_open = true;
 		self.tab = Tab::Gifs;
 		self.gif_query.clear();
 		self.gif_changed_at = None;
-		self.gif_section = match section {
-			"" => GifSection::Home,
-			"favorites" => GifSection::Favorites,
-			"trending" => GifSection::Trending,
-			query => {
-				self.gif_query = query.to_owned();
-				GifSection::Home
-			}
-		};
+		if let Some(query) = section.strip_prefix("favorites:") {
+			self.gif_query = query.chars().take(64).collect();
+			self.gif_section = GifSection::Favorites;
+		} else {
+			self.gif_section = match section {
+				"" => GifSection::Home,
+				"favorites" => GifSection::Favorites,
+				"trending" => GifSection::Trending,
+				query => {
+					self.gif_query = query.chars().take(64).collect();
+					GifSection::Home
+				}
+			};
+		}
+	}
+	pub(crate) fn open_emojis(&mut self) {
+		self.pending_open = true;
+		self.tab = Tab::Emoji;
+		self.focus = true;
 	}
 	pub(crate) fn open_stickers(&mut self, sticker: Option<&model::Sticker>) {
 		self.pending_open = true;
@@ -741,32 +804,69 @@ impl Picker {
 		}
 	}
 
-	pub(crate) fn record(&mut self, text: &str) {
-		let Some(index) = standard().iter().position(|(emoji, _)| *emoji == text) else {
-			return;
+	/// Closes and clears the picker, keeping this session's usage ranking.
+	pub(crate) fn reset(&mut self) {
+		let frequent = std::mem::take(&mut self.frequent);
+		*self = Self {
+			frequent,
+			..Self::default()
 		};
+	}
+
+	/// Counts a Unicode emoji used outside the picker, such as from the quick reaction bar.
+	pub(crate) fn record(&mut self, state: &mut State, text: &str, reaction: bool) {
+		if let Some(index) = standard().iter().position(|(emoji, _)| *emoji == text) {
+			self.record_used(Used::Unicode(index));
+			if let Some(key) = frecency_key(Used::Unicode(index)) {
+				state.record_emoji_use(&key, reaction);
+			}
+		}
+	}
+
+	fn record_used(&mut self, used: Used) {
 		let count = self
 			.frequent
 			.iter()
-			.position(|(i, _)| *i == index)
+			.position(|(entry, _)| *entry == used)
 			.map_or(1, |position| {
 				self.frequent.remove(position).1.saturating_add(1)
 			});
 		if self.frequent.len() == 32 {
 			self.frequent.pop();
 		}
-		self.frequent.insert(0, (index, count));
+		self.frequent.insert(0, (used, count));
 		self.frequent
 			.sort_by_key(|entry| std::cmp::Reverse(entry.1));
 	}
 
-	/// The most used Unicode emoji first, filled with the hover bar defaults.
-	pub(crate) fn quick_reactions(&self) -> [&'static str; 3] {
+	/// The most used Unicode reactions first, this session's then the account's, filled with
+	/// the hover bar defaults.
+	pub(crate) fn quick_reactions(&self, state: &State) -> [&'static str; 3] {
 		let mut quick = crate::reactions::QUICK_DEFAULTS;
 		let mut filled = 0;
-		for text in self.frequent.iter().take(3).map(|(i, _)| standard()[*i].0) {
-			quick[filled] = text;
-			filled += 1;
+		let synced = state
+			.emoji_frecency
+			.ranking
+			.reactions
+			.iter()
+			.filter_map(|key| catalog_index(key));
+		let unicode = self
+			.frequent
+			.iter()
+			.filter_map(|(used, _)| match used {
+				Used::Unicode(index) => Some(*index),
+				Used::Custom(_) => None,
+			})
+			.chain(synced)
+			.map(|index| standard()[index].0);
+		for text in unicode {
+			if filled == 3 {
+				break;
+			}
+			if !quick[..filled].contains(&text) {
+				quick[filled] = text;
+				filled += 1;
+			}
 		}
 		for text in crate::reactions::QUICK_DEFAULTS {
 			if filled == 3 {
@@ -780,16 +880,46 @@ impl Picker {
 		quick
 	}
 
-	fn favorites(&self) -> Vec<usize> {
-		let mut favorites: Vec<_> = self.frequent.iter().take(8).map(|(i, _)| *i).collect();
+	/// This session's most used emoji, then the account's synced ranking for reactions or
+	/// messages, as Discord's frequently used row; custom ones only while their server is
+	/// loaded. Filled with defaults.
+	fn favorites(&self, state: &State) -> Vec<Used> {
+		let ranking = &state.emoji_frecency.ranking;
+		let keys = if matches!(self.reaction, Some((Target::React(_), ..))) {
+			&ranking.reactions
+		} else {
+			&ranking.messages
+		};
+		// Numeric keys are custom emoji ids, except Unicode names such as `100`.
+		let synced = keys.iter().filter_map(|key| {
+			key.parse()
+				.ok()
+				.map(Id)
+				.filter(|id| state.custom_emoji(*id).is_some())
+				.map(Used::Custom)
+				.or_else(|| catalog_index(key).map(Used::Unicode))
+		});
+		let mut favorites = Vec::with_capacity(FAVORITES);
+		for used in self.frequent.iter().map(|(used, _)| *used).chain(synced) {
+			if favorites.len() == FAVORITES {
+				break;
+			}
+			if !favorites.contains(&used)
+				&& match used {
+					Used::Unicode(_) => true,
+					Used::Custom(id) => state.custom_emoji(id).is_some(),
+				} {
+				favorites.push(used);
+			}
+		}
 		for text in ["👍", "❤️", "😂", "🎉", "👀", "✅", "🙏", "😢"] {
-			if favorites.len() == 8 {
+			if favorites.len() == FAVORITES {
 				break;
 			}
 			if let Some(index) = standard().iter().position(|(emoji, _)| *emoji == text)
-				&& !favorites.contains(&index)
+				&& !favorites.contains(&Used::Unicode(index))
 			{
-				favorites.push(index);
+				favorites.push(Used::Unicode(index));
 			}
 		}
 		favorites
@@ -1033,7 +1163,8 @@ impl Picker {
 		}
 		// Remote requests happen before the popout borrows navigation state immutably.
 		let gif_mode = self.gif_mode(ui);
-		if gifs_tab
+		// The same settings read carries the account's frequently used emoji.
+		if (gifs_tab || self.tab == Tab::Emoji)
 			&& !state.gifs.sync_attempted
 			&& let Some(command) = state.request_gif_favorites()
 		{
@@ -1225,11 +1356,19 @@ impl Picker {
 												colors.muted,
 											);
 											let (text, hint, label) = if gifs_tab {
-												(
-													&mut self.gif_query,
-													"emoji-picker-search-klipy",
-													"emoji-picker-search-gifs-label",
-												)
+												if self.gif_section == GifSection::Favorites {
+													(
+														&mut self.gif_query,
+														"emoji-picker-search-favorites",
+														"emoji-picker-search-favorites-label",
+													)
+												} else {
+													(
+														&mut self.gif_query,
+														"emoji-picker-search-klipy",
+														"emoji-picker-search-gifs-label",
+													)
+												}
 											} else if stickers_tab {
 												(
 													&mut self.stickers.query,
@@ -1246,7 +1385,15 @@ impl Picker {
 											let search_id = ui.scope_id().with("picker-search");
 											// New Areas have an invisible sizing pass before they can take focus.
 											// Request before TextEdit runs so the first typed character is retained.
-											if self.focus
+											// The click that opened the picker landed outside the field and would
+											// take the focus straight back, so wait for it to finish.
+											let clicking = ui.input(|input| {
+												input.pointer.any_pressed()
+													|| input.pointer.any_released()
+											});
+											if self.focus && clicking {
+												ui.ctx().request_repaint();
+											} else if self.focus
 												&& !ui.is_sizing_pass() && ui.ctx().memory(
 												|memory| memory.allows_interaction(ui.layer_id()),
 											) {
@@ -1270,8 +1417,10 @@ impl Picker {
 											);
 											if search.changed() {
 												if gifs_tab {
-													self.gif_changed_at =
-														Some(ui.input(|i| i.time));
+													if self.gif_section != GifSection::Favorites {
+														self.gif_changed_at =
+															Some(ui.input(|i| i.time));
+													}
 												} else if !stickers_tab {
 													self.filter();
 												}
@@ -1445,7 +1594,7 @@ impl Picker {
 									.layout(egui::Layout::top_down(egui::Align::Min)),
 								|ui| {
 									ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-									if self.reaction.is_some() && self.query.is_empty() {
+									if self.query.is_empty() && self.server.is_none() {
 										ui.label(
 											crate::design::semibold(
 												ui,
@@ -1457,30 +1606,82 @@ impl Picker {
 											.color(colors.muted),
 										);
 										ui.horizontal_wrapped(|ui| {
-											for index in self.favorites() {
-												let (text, name) = standard()[index];
-												let emoji = model::ReactionEmoji {
-													id: None,
-													name: Some(text.into()),
+											for favorite in self.favorites(state) {
+												let custom = match favorite {
+													Used::Custom(id) => state.custom_emoji(id),
+													Used::Unicode(_) => None,
 												};
-												let response = cell(
-													ui,
-													crate::emoji::image(ui.ctx(), text, 32.0),
-													name,
-													self.can_pick(state, &emoji, None),
-													&colors,
-												);
-												if response.hovered() {
-													hovered = Some((
-														crate::emoji::image(ui.ctx(), text, 32.0),
-														text.into(),
-														shortcodes()[index].clone(),
-													));
+												let (image, name, code, emoji, text) =
+													match (favorite, custom) {
+														(_, Some((_, custom))) => (
+															avatars.custom_image(
+																ui.ctx(),
+																custom.id,
+																32.0,
+																demo,
+															),
+															custom.name.clone(),
+															format!(":{}:", custom.name),
+															model::ReactionEmoji {
+																id: Some(custom.id),
+																name: Some(custom.name.clone()),
+															},
+															custom.markup(),
+														),
+														(Used::Unicode(index), None) => {
+															let (text, _) = standard()[index];
+															(
+																crate::emoji::image(
+																	ui.ctx(),
+																	text,
+																	32.0,
+																),
+																text.to_owned(),
+																shortcodes()[index].clone(),
+																model::ReactionEmoji {
+																	id: None,
+																	name: Some(text.into()),
+																},
+																text.to_owned(),
+															)
+														}
+														(Used::Custom(_), None) => continue,
+													};
+												let enabled = self.can_pick(state, &emoji, custom);
+												let response = ui
+													.push_id(("frequent", emoji.id, &name), |ui| {
+														cell(
+															ui,
+															image.clone(),
+															&code,
+															enabled,
+															&colors,
+														)
+													})
+													.inner;
+												let response = if enabled {
+													response
+												} else {
+													response.on_hover_text(
+														if self.nitro_locked(state, custom) {
+															crate::i18n::translate(
+																"emoji-picker-popup-requires-nitro",
+															)
+														} else {
+															crate::i18n::translate(
+																"emoji-picker-popup-cannot-add-this-reaction-right-now",
+															)
+														},
+													)
+												};
+												if response.hovered() || response.has_focus() {
+													hovered = Some((image, name, code));
+													hovered_source =
+														custom.map(|(g, _)| g.name.as_str());
 												}
-												if response.clicked() {
-													selected =
-														Some(self.pick(state, emoji, text.into()));
-													used = Some(text);
+												if response.clicked() && enabled {
+													selected = Some(self.pick(state, emoji, text));
+													used = Some(favorite);
 												}
 											}
 										});
@@ -1670,13 +1871,13 @@ impl Picker {
 																	source.map(|g| g.name.as_str());
 															}
 															if response.clicked() && enabled {
-																if source.is_none() {
-																	used = Some(
-																		standard()[unicode
-																			[index - custom.len()]]
-																		.0,
-																	);
-																}
+																used = Some(match emoji.id {
+																	Some(id) => Used::Custom(id),
+																	None => Used::Unicode(
+																		unicode
+																			[index - custom.len()],
+																	),
+																});
 																selected = Some(
 																	self.pick(state, emoji, text),
 																);
@@ -1832,10 +2033,15 @@ impl Picker {
 			// Keep a form field's popout above the dialog that opened it.
 			ui.ctx().set_sublayer(ui.layer_id(), area.response.layer_id);
 		}
-		if self.reaction.is_some()
-			&& let Some(text) = used
+		// Form fields pick an emoji to configure, not to use.
+		if !matches!(self.reaction, Some((Target::Choose { .. }, _, _)))
+			&& let Some(used) = used
 		{
-			self.record(text);
+			self.record_used(used);
+			if let Some(key) = frecency_key(used) {
+				let reaction = matches!(self.reaction, Some((Target::React(_), ..)));
+				state.record_emoji_use(&key, reaction);
+			}
 		}
 		match gif_action {
 			Some(GifAction::Refresh) => {
@@ -1863,18 +2069,32 @@ impl Picker {
 						&& gif_trigger.is_none_or(|trigger| !trigger.rect.contains(pos))
 				})
 		});
-		self.open = !clicked_outside && selected.is_none();
+		// Shift keeps the popout open for another emoji or reaction, like Discord.
+		let keep = matches!(selected, Some(Pick::Insert(_) | Pick::React(..)))
+			&& ui.input(|i| i.modifiers.shift);
+		self.open = !clicked_outside && (selected.is_none() || keep);
 		if !self.open {
 			self.close_gifs(state, commands);
 		}
-		if selected.is_some() {
+		if keep {
+			self.focus = true;
+		} else if selected.is_some() {
+			if !self.query.is_empty() {
+				self.query.clear();
+				self.filter();
+			}
 			trigger.request_focus();
 		}
 		selected
 	}
 
-	/// Which GIF view is shown; typing pauses briefly before a search fires.
+	/// Which GIF view is shown; typing pauses briefly before a remote search fires, while
+	/// favorites filter locally on each keystroke.
 	fn gif_mode(&mut self, ui: &egui::Ui) -> GifMode {
+		if self.gif_section == GifSection::Favorites {
+			self.gif_changed_at = None;
+			return GifMode::Favorites;
+		}
 		let now = ui.input(|i| i.time);
 		if let Some(at) = self.gif_changed_at {
 			if now - at >= GIF_DEBOUNCE {
@@ -1983,32 +2203,59 @@ impl Picker {
 								),
 							);
 						} else {
-							let grid_action = gif_grid(
-								ui,
-								"favorites",
-								&state.gifs.favorites,
-								state,
-								avatars,
-								colors,
-								demo,
-								hovered,
-							);
-							if grid_action.is_some() {
-								action = grid_action;
+							let typed = self.gif_query.trim();
+							let filtered: Vec<model::Gif>;
+							let gifs: &[model::Gif] = if typed.is_empty() {
+								&state.gifs.favorites
+							} else {
+								let terms: Vec<String> =
+									typed.split_whitespace().map(str::to_lowercase).collect();
+								filtered = state
+									.gifs
+									.favorites
+									.iter()
+									.filter(|gif| gif_matches_favorite_query(gif, &terms))
+									.cloned()
+									.collect();
+								&filtered
+							};
+							if gifs.is_empty() {
+								crate::design::empty_state(
+									ui,
+									crate::icons::Icon::Star,
+									&crate::i18n::translate("emoji-picker-gif-body-no-gifs-found"),
+									&crate::i18n::translate(
+										"emoji-picker-gif-body-try-a-different-search-term",
+									),
+								);
+							} else {
+								let grid_action = gif_grid(
+									ui,
+									("favorites", typed),
+									gifs,
+									state,
+									avatars,
+									colors,
+									demo,
+									hovered,
+								);
+								if grid_action.is_some() {
+									action = grid_action;
+								}
 							}
 						}
 					}
 					GifMode::Waiting => {
-						status_row(ui, colors, true, "emoji-picker-gif-body-searching-klipy");
+						gif_placeholder(ui, "emoji-picker-gif-body-searching-klipy", None);
 					}
 					GifMode::Remote(query) => {
 						let view = state.gifs.view.as_ref().filter(|view| view.query == *query);
 						match view {
 							Some(view) if view.loading => {
-								status_row(ui, colors, true, "emoji-picker-gif-body-loading-gifs");
+								gif_placeholder(ui, "emoji-picker-gif-body-loading-gifs", None);
 							}
 							Some(view) if view.error.is_some() => {
-								status_row(ui, colors, false, view.error.unwrap_or_default());
+								status_row(ui, colors, view.error.unwrap_or_default());
 								ui.add_space(8.0);
 								if retry_button(ui, state) {
 									action = Some(GifAction::Retry(query.clone()));
@@ -2050,7 +2297,6 @@ impl Picker {
 								status_row(
 									ui,
 									colors,
-									false,
 									"emoji-picker-gif-body-gif-search-needs-a-connected-session",
 								);
 							}
@@ -2067,6 +2313,8 @@ const WIDTH: f32 = 424.0;
 const HEIGHT: f32 = 476.0;
 const TILE_GAP: f32 = 8.0;
 const TILE_HEIGHT: f32 = 92.0;
+/// Category tiles shown while trending loads, a typical category count.
+const CATEGORY_PLACEHOLDERS: usize = 8;
 
 /// Centered retry control under a failed GIF status row.
 fn retry_button(ui: &mut egui::Ui, state: &State) -> bool {
@@ -2080,16 +2328,28 @@ fn retry_button(ui: &mut egui::Ui, state: &State) -> bool {
 	.inner
 }
 
-fn status_row(ui: &mut egui::Ui, colors: &crate::design::Palette, spinner: bool, text: &str) {
+fn status_row(ui: &mut egui::Ui, colors: &crate::design::Palette, text: &str) {
 	let text = crate::i18n::translate_if_key(text);
 	ui.add_space(24.0);
 	ui.vertical_centered(|ui| {
-		if spinner {
-			ui.add(egui::Spinner::new().size(22.0).color(colors.muted));
-			ui.add_space(8.0);
-		}
 		ui.label(egui::RichText::new(text).color(colors.muted));
 	});
+}
+
+/// Placeholder tiles on the two-column grid that [`gif_grid`] and [`gif_home`] share, `count`
+/// of them or the rows that fit the view. Results vary in height, so every placeholder stands
+/// at the home tile height. `label` is a locale key.
+fn gif_placeholder(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
+	let count = count.unwrap_or_else(|| {
+		2 * crate::skeleton::fitting_count(ui.available_height(), TILE_HEIGHT + TILE_GAP, TILE_GAP)
+	});
+	crate::skeleton::tiles(
+		ui,
+		&crate::i18n::translate(label),
+		egui::vec2((ui.available_width() - TILE_GAP) / 2.0, TILE_HEIGHT),
+		TILE_GAP,
+		count,
+	);
 }
 
 /// Object-fit cover: the part of the texture that fills `rect` without distortion.
@@ -2214,12 +2474,14 @@ fn gif_home(
 		.and_then(|gif| avatars.gif_texture(ui.ctx(), gif, demo));
 	let mut chosen = None;
 	let mut retry = false;
-	let rows = 1 + categories.len().div_ceil(2);
 	let failed = trending
 		.filter(|view| !view.loading)
 		.and_then(|view| view.error);
 	let loading = categories.is_empty() && trending.is_some_and(|view| view.loading);
-	let status_row = failed.is_some() || loading;
+	// Placeholder tiles stand in for the categories until they arrive.
+	let placeholders = if loading { CATEGORY_PLACEHOLDERS } else { 0 };
+	let rows = 1 + (categories.len() + placeholders).div_ceil(2);
+	let status_row = failed.is_some();
 	let tiles_height = rows as f32 * TILE_HEIGHT + (rows.saturating_sub(1)) as f32 * TILE_GAP;
 	let total = tiles_height + 8.0 + if status_row { TILE_GAP + 40.0 } else { 0.0 };
 	egui::ScrollArea::vertical()
@@ -2307,25 +2569,17 @@ fn gif_home(
 				);
 			}
 			if loading {
-				let below = egui::Rect::from_min_size(
-					egui::pos2(area.left(), area.top() + tiles_height + TILE_GAP),
-					egui::vec2(width, 40.0),
+				let placeholder = egui::Rect::from_min_max(
+					cell(2).min,
+					egui::pos2(area.right(), area.top() + tiles_height),
 				);
-				ui.scope_builder(
-					egui::UiBuilder::new()
-						.max_rect(below)
-						.layout(egui::Layout::left_to_right(egui::Align::Center)),
-					|ui| {
-						ui.spacing_mut().item_spacing.x = 8.0;
-						ui.add(egui::Spinner::new().size(16.0).color(colors.muted));
-						ui.label(
-							egui::RichText::new(crate::i18n::translate(
-								"emoji-picker-gif-home-loading-trending-categories",
-							))
-							.color(colors.muted),
-						);
-					},
-				);
+				ui.scope_builder(egui::UiBuilder::new().max_rect(placeholder), |ui| {
+					gif_placeholder(
+						ui,
+						"emoji-picker-gif-home-loading-trending-categories",
+						Some(placeholders),
+					);
+				});
 			}
 		});
 	if retry {
@@ -2543,9 +2797,264 @@ fn cell(
 	response
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+	match byte {
+		b'0'..=b'9' => Some(byte - b'0'),
+		b'a'..=b'f' => Some(byte - b'a' + 10),
+		b'A'..=b'F' => Some(byte - b'A' + 10),
+		_ => None,
+	}
+}
+
+fn percent_decode_lossy(input: &str) -> std::borrow::Cow<'_, str> {
+	if !input.contains('%') {
+		return input.into();
+	}
+	let bytes = input.as_bytes();
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut i = 0;
+	while i < bytes.len() {
+		if bytes[i] == b'%'
+			&& i + 2 < bytes.len()
+			&& let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+		{
+			out.push((hi << 4) | lo);
+			i += 3;
+		} else {
+			out.push(bytes[i]);
+			i += 1;
+		}
+	}
+	String::from_utf8_lossy(&out).into_owned().into()
+}
+
+fn strip_media_extension(segment: &str) -> &str {
+	const EXTENSIONS: [&str; 10] = [
+		"gif", "webp", "mp4", "webm", "png", "jpg", "jpeg", "apng", "avif", "mov",
+	];
+	let Some((stem, ext)) = segment.rsplit_once('.') else {
+		return segment;
+	};
+	if !stem.is_empty()
+		&& EXTENSIONS
+			.iter()
+			.any(|known| ext.eq_ignore_ascii_case(known))
+	{
+		stem
+	} else {
+		segment
+	}
+}
+
+/// Descriptive last path segment (slug or filename stem) of a GIF URL, excluding scheme,
+/// hostname, query parameters and common media extensions so synced favorites without a
+/// title remain searchable without matching hosts or signed query tokens.
+fn gif_url_slug(url: &str) -> Option<String> {
+	let without_query = url.split(['?', '#']).next()?;
+	let path = if let Some((_, rest)) = without_query.split_once("://") {
+		let (_, path) = rest.split_once('/')?;
+		path
+	} else {
+		without_query
+	};
+	let segment = path.rsplit('/').find(|part| !part.is_empty())?;
+	// Decode first: an encoded dot (`party%2Egif`) must still lose its media extension.
+	let decoded = percent_decode_lossy(segment);
+	let lower = strip_media_extension(&decoded).to_lowercase();
+	(!lower.is_empty()).then_some(lower)
+}
+
+fn gif_matches_favorite_query(gif: &model::Gif, terms: &[String]) -> bool {
+	let title = gif.title.to_lowercase();
+	let url_slug = gif_url_slug(&gif.url);
+	let preview_slug = (gif.preview != gif.url)
+		.then(|| gif_url_slug(&gif.preview))
+		.flatten();
+	terms.iter().all(|term| {
+		title.contains(term.as_str())
+			|| url_slug
+				.as_deref()
+				.is_some_and(|slug| slug.contains(term.as_str()))
+			|| preview_slug
+				.as_deref()
+				.is_some_and(|slug| slug.contains(term.as_str()))
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn gif_favorites_search_filters_locally_by_title_and_url_slug_without_remote_requests() {
+		// An encoded dot still drops the media extension, so "gif" does not match every URL.
+		assert_eq!(
+			gif_url_slug("https://media.example/party%2Egif?x=1").as_deref(),
+			Some("party")
+		);
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		let titled = model::Gif {
+			id: "titled".into(),
+			title: "Happy dance".into(),
+			url: "https://tenor.com/view/synthetic-3-gif-1003".into(),
+			preview: "https://media.tenor.com/synthetic/3/tenor.png".into(),
+			width: 320,
+			height: 240,
+		};
+		let synced = model::Gif {
+			id: "synced".into(),
+			title: String::new(),
+			url: "https://cdn.discordapp.com/attachments/111/222/party%20parrot.gif?ex=deadbeef&hm=happy"
+				.into(),
+			preview: "https://media.discordapp.net/attachments/111/222/party%20parrot.gif?hm=happy"
+				.into(),
+			width: 300,
+			height: 300,
+		};
+		state.restore_gif_favorites(vec![titled.clone(), synced.clone()]);
+		// Match helper checks title and URL filename stem while ignoring host, path prefix,
+		// media extension and signed query tokens.
+		let matches = |gif: &model::Gif, query: &str| {
+			let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+			gif_matches_favorite_query(gif, &terms)
+		};
+		assert!(matches(&titled, "happy dance"));
+		assert!(!matches(&synced, "happy"));
+		assert!(matches(&synced, "party parrot"));
+		assert!(!matches(&synced, "discordapp"));
+		assert!(!matches(&synced, "attachments"));
+		assert!(!matches(&synced, "gif"));
+		// Typing inside Favorites filters the displayed grid locally with zero remote requests.
+		ctx.enable_accesskit();
+		let mut picker = Picker {
+			open: true,
+			focus: true,
+			channel: Some(channel),
+			generation: state.generation,
+			tab: Tab::Gifs,
+			gif_section: GifSection::Favorites,
+			..Picker::default()
+		};
+		let mut avatars = Avatars::default();
+		let mut commands = Vec::new();
+		let mut run = |picker: &mut Picker,
+		               state: &mut State,
+		               commands: &mut Vec<Command>,
+		               time: f64,
+		               events| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					picker.show(ui, state, channel, &mut avatars, commands);
+				},
+			);
+			let labels: Vec<String> = output
+				.platform_output
+				.accesskit_update
+				.as_ref()
+				.map(|update| {
+					update
+						.nodes
+						.iter()
+						.filter_map(|(_, node)| node.label().map(str::to_owned))
+						.collect()
+				})
+				.unwrap_or_default();
+			let mut texts = Vec::new();
+			fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+				match shape {
+					egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+					egui::Shape::Vec(shapes) => {
+						for child in shapes {
+							collect_texts(child, out);
+						}
+					}
+					_ => {}
+				}
+			}
+			for clipped in &output.shapes {
+				collect_texts(&clipped.shape, &mut texts);
+			}
+			output.drop_without_applying_deltas();
+			(labels, texts)
+		};
+		let favorite_label = crate::i18n::translate("emoji-picker-gif-grid-favorite");
+		let send_gif_label = crate::i18n::translate("emoji-picker-gif-grid-send-gif");
+		let empty_heading = crate::i18n::translate("emoji-picker-gif-body-no-gifs-found");
+		run(&mut picker, &mut state, &mut commands, 0.0, vec![]);
+		let (initial_labels, _) = run(&mut picker, &mut state, &mut commands, 0.05, vec![]);
+		assert_eq!(
+			initial_labels
+				.iter()
+				.filter(|label| label.as_str() == favorite_label)
+				.count(),
+			2
+		);
+		assert!(
+			initial_labels
+				.iter()
+				.any(|label| label.contains("Happy dance"))
+		);
+		run(
+			&mut picker,
+			&mut state,
+			&mut commands,
+			0.1,
+			vec![egui::Event::Text("parrot".into())],
+		);
+		// Past the remote debounce window, Favorites shows only the matching GIF and emits no `Command::Gifs`.
+		let (filtered_labels, filtered_texts) =
+			run(&mut picker, &mut state, &mut commands, 1.0, vec![]);
+		assert_eq!(picker.gif_query, "parrot");
+		assert_eq!(picker.gif_section, GifSection::Favorites);
+		assert_eq!(
+			filtered_labels
+				.iter()
+				.filter(|label| label.as_str() == favorite_label)
+				.count(),
+			1
+		);
+		assert!(filtered_labels.iter().any(|label| label == &send_gif_label));
+		assert!(
+			!filtered_labels
+				.iter()
+				.any(|label| label.contains("Happy dance"))
+		);
+		assert!(!filtered_texts.iter().any(|text| text == &empty_heading));
+		assert!(
+			!commands
+				.iter()
+				.any(|command| matches!(command, Command::Gifs { .. })),
+			"searching Favorites must not trigger a remote KLIPY search"
+		);
+		// Non-matching query renders the no-results state without emitting remote requests.
+		picker.gif_query = "no-such-favorite-xyz".into();
+		let (empty_labels, empty_texts) = run(&mut picker, &mut state, &mut commands, 2.0, vec![]);
+		assert_eq!(
+			empty_labels
+				.iter()
+				.filter(|label| label.as_str() == favorite_label)
+				.count(),
+			0
+		);
+		assert!(empty_texts.iter().any(|text| text == &empty_heading));
+		assert!(
+			!commands
+				.iter()
+				.any(|command| matches!(command, Command::Gifs { .. }))
+		);
+	}
+
 	#[test]
 	fn gif_favorite_loading_is_single_flight_and_video_placeholders_never_request_media() {
 		let ctx = egui::Context::default();
@@ -2632,6 +3141,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(model::GuildPatch {
+				banner: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: guild,
 				name: model::Patch::Value("Needle server".into()),
@@ -2909,6 +3419,8 @@ mod tests {
 		let ctx = egui::Context::default();
 		crate::emoji::install(&ctx).unwrap();
 		let mut state = test_support::demo_state();
+		// The emoji tab's frecency settings read is not under test here.
+		state.gifs.sync_attempted = true;
 		let channel = state.selected.unwrap();
 		let message = Id(500);
 		state.drafts.insert(channel, "Keep my draft".into());
@@ -2986,7 +3498,13 @@ mod tests {
 			assert!(selected && !picker.open);
 			assert_eq!(state.drafts[&channel], "Keep my draft");
 		}
-		assert_eq!(standard()[picker.favorites()[0]].0, "🚀");
+		// Custom reactions rank beside Unicode ones.
+		let rocket = standard()
+			.iter()
+			.position(|(emoji, _)| *emoji == "🚀")
+			.unwrap();
+		assert!(picker.favorites(&state)[..2].contains(&Used::Unicode(rocket)));
+		assert!(picker.favorites(&state)[..2].contains(&Used::Custom(Id(9001))));
 		state.reactions = Default::default();
 		picker.open_reaction(&state, message, anchor, egui::Id::unique("synthetic-react"));
 		frame(
@@ -3023,6 +3541,7 @@ mod tests {
 		ctx.enable_accesskit();
 		crate::emoji::install(&ctx).unwrap();
 		let mut state = test_support::demo_state();
+		state.gifs.sync_attempted = true;
 		let message = Id(500);
 		let mut picker = Picker::default();
 		let mut avatars = Avatars::default();
@@ -3222,22 +3741,51 @@ mod tests {
 	#[test]
 	fn favorite_usage_is_ranked_deduplicated_and_bounded() {
 		let mut picker = Picker::default();
-		assert_eq!(picker.favorites().len(), 8);
-		assert_eq!(standard()[picker.favorites()[0]].0, "👍");
-		picker.record("🚀");
-		picker.record("❤️");
-		picker.record("🚀");
-		assert_eq!(standard()[picker.favorites()[0]].0, "🚀");
-		let unique: std::collections::BTreeSet<_> = picker.favorites().into_iter().collect();
-		assert_eq!(unique.len(), 8);
+		let state = State::default();
+		let first = |picker: &Picker| match picker.favorites(&state)[0] {
+			Used::Unicode(index) => standard()[index].0,
+			Used::Custom(_) => panic!("no custom emoji are loaded"),
+		};
+		assert_eq!(picker.favorites(&state).len(), 8);
+		assert_eq!(first(&picker), "👍");
+		picker.record_used(Used::Unicode(catalog_index("🚀").unwrap()));
+		picker.record_used(Used::Unicode(catalog_index("❤️").unwrap()));
+		picker.record_used(Used::Unicode(catalog_index("🚀").unwrap()));
+		assert_eq!(first(&picker), "🚀");
+		// Custom emoji from a server that is no longer loaded leave no hole in the row.
+		picker.record_used(Used::Custom(Id(404)));
+		let favorites = picker.favorites(&state);
+		assert!(!favorites.contains(&Used::Custom(Id(404))));
+		for (index, used) in favorites.iter().enumerate() {
+			assert!(!favorites[..index].contains(used));
+		}
+		assert_eq!(favorites.len(), 8);
 		for (text, _) in standard().iter().take(100) {
-			picker.record(text);
+			picker.record_used(Used::Unicode(catalog_index(text).unwrap()));
 		}
 		assert_eq!(picker.frequent.len(), 32);
 		assert_eq!(picker.frequent.capacity(), 32);
 		picker.frequent[0].1 = u32::MAX;
-		picker.record(standard()[picker.frequent[0].0].0);
+		picker.record_used(picker.frequent[0].0);
 		assert_eq!(picker.frequent[0].1, u32::MAX);
+
+		// The account's synced ranking follows this session's picks; `100` is a Unicode name.
+		let mut picker = Picker::default();
+		let mut state = State::default();
+		state.emoji_frecency.ranking.messages = ["100", "1234567890123", "joy", "unknown", "🚀"]
+			.map(String::from)
+			.into();
+		picker.record_used(Used::Unicode(catalog_index("🚀").unwrap()));
+		let texts: Vec<_> = picker
+			.favorites(&state)
+			.into_iter()
+			.map(|used| match used {
+				Used::Unicode(index) => standard()[index].0,
+				Used::Custom(_) => panic!("no custom emoji are loaded"),
+			})
+			.collect();
+		assert_eq!(texts[..3], ["🚀", "💯", "😂"]);
+		assert_eq!(texts.iter().filter(|text| **text == "🚀").count(), 1);
 	}
 
 	#[test]
@@ -3263,6 +3811,9 @@ mod tests {
 		let cursor = shortcode.chars().count();
 		assert!(complete_shortcode(&mut shortcode, cursor, 64, false).is_some());
 		assert!(shortcode.ends_with("❤️"));
+		let mut single = "no :x:".to_owned();
+		assert!(complete_shortcode(&mut single, 6, 64, false).is_some());
+		assert_eq!(single, "no ❌");
 		assert!(model::message_options::valid(
 			&shortcode,
 			client_core::MAX_CONTENT,
@@ -3349,6 +3900,7 @@ mod tests {
 	fn server_grid_only_requests_visible_images_and_resets_on_navigation() {
 		let mut state = State {
 			guilds: vec![model::Guild {
+				banner: None,
 				default_message_notifications: None,
 				stickers: None,
 				id: Id(1),
@@ -3368,6 +3920,8 @@ mod tests {
 				),
 			}],
 			channels: vec![model::Channel {
+				user_limit: None,
+				slowmode: 0,
 				id: Id(2),
 				guild: None,
 				parent_id: None,

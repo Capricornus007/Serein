@@ -51,8 +51,10 @@ general-start-minimized = 最小化启动
 general-start-minimized-description = 在背景启动，不占用你的屏幕。
 general-startup-unavailable = 自动启动仅支持 Windows 和 macOS。
 general-window = 窗口
-general-hide-decorations = 隐藏窗口装饰
-general-hide-decorations-description = 拿掉系统标题列与边框，改用窗口管理员来移动、调整大小或关闭 Serein。
+general-hide-decorations = 无标题栏
+general-hide-decorations-description = 适用于平铺式窗口管理器：移除所有标题栏与边框，包括 Serein 自己的标题栏。请用窗口管理器移动、调整大小或关闭 Serein。
+general-custom-title-bar = 自定义标题列
+general-custom-title-bar-description = 以 Serein 自己的 GTK 4 风格标题列取代系统标题列。
 general-hide-title-bar = 隐藏 Serein 标题列
 general-hide-title-bar-description = 改用系统标题列与窗口按钮。
 general-keep-menu-bar = 让 Serein 留在菜单栏
@@ -65,6 +67,13 @@ general-graphics = 图形
 general-render-with = 渲染方式
 general-gpu-restart = 下次启动 Serein 时生效。
 general-gpu-current-prefix = 目前绘制使用
+general-steady-refresh-rate = 固定刷新率
+general-steady-refresh-rate-description = 当 Serein 是活动窗口时，会以显示器的刷新率绘制，让可变刷新率（VRR、G-SYNC、FreeSync）显示器可以保持同一刷新率而不会闪烁。会更耗电。
+steady-refresh-prompt-title = 检测到 G-SYNC 显示器
+steady-refresh-prompt-body = Serein 只在内容变化时重新绘制，因此当 Serein 是活动窗口时，G-SYNC 显示器可能会闪烁。固定刷新率会以显示器的刷新率绘制来避免闪烁，但会更耗电。要开启吗？
+steady-refresh-prompt-turn-on = 开启
+steady-refresh-prompt-keep-off = 不用了
+steady-refresh-prompt-settings = 之后可以在设置的 { $page } > { $group } 中更改。
 gpu-automatic = 自动
 gpu-high-performance = 高性能
 gpu-power-saving = 省电
@@ -83,6 +92,10 @@ your-account = 你的账号
 reconnecting = 重新连接中…
 hide-chat = 隐藏聊天
 show-chat = 显示聊天
+settings-text-sizes = 文字大小
+settings-text-size-chat = 聊天消息
+settings-text-size-channels = 频道列表
+settings-text-size-members = 成员列表
 search-conversation = 搜索这个对话
 show-member-list = 显示成员清单
 pinned-messages = 置顶的消息
@@ -303,7 +316,14 @@ attachments-media-menu-unavailable-for-synthetic-attachments = 合成附件无�
 # Context: open_original
 attachments-open-original-open-original = 打开原始文件…
 # Context: pending_card
+attachments-mark-spoiler = 将附件标记为剧透
+attachments-remove-spoiler = 取消附件剧透标记
+attachments-spoiler-label = 剧透
 attachments-pending-card-remove-attachment = 移除附件
+# Context: pending_viewer
+attachments-pending-viewer-full-size-unavailable = 无法显示原尺寸预览
+attachments-pending-viewer-loading = 正在加载全尺寸图片…
+attachments-pending-viewer-close = 关闭（Esc）
 attachments-loading-card-preparing = 准备中…
 
 # Context: show_status
@@ -400,6 +420,15 @@ message-request-title = 消息请求
 ## crates/ui/src/channel_menu.rs
 # Context: context
 channel-menu-context-add-to-favorites = 加入收藏
+channel-menu-context-remove-from-channel-list = 从频道列表中移除
+channel-menu-context-add-to-channel-list = 添加到频道列表
+channel-browser-title = 浏览频道
+channel-browser-subtitle = 选择要在频道列表中显示的频道。
+channel-browser-show-all-channels = 显示所有频道
+channel-browser-search = 搜索频道
+channel-browser-follow-category = 关注类别
+channel-browser-saving = 正在保存…
+channel-browser-unavailable = 频道列表设置暂时不可用。
 # Context: context
 channel-menu-context-copy-channel-id = 复制频道 ID
 # Context: context
@@ -1653,22 +1682,14 @@ main-restoring-screen-use-a-different-account = 使用其他账户
 main-restoring-screen-welcome-back = 欢迎回来
 # Context: sign_in_accounts
 main-sign-in-accounts-saved-accounts = 已保存的账户
-# Context: sign_in_consent
-main-sign-in-consent-i-own-this-account-and-authorize-this-session = 该账户为本人所有，我授权此会话。
-# Context: sign_in_consent
-main-sign-in-consent-passwords-and-2fa-stay-on-discord-s-own-login-page = 密码与 2FA 只留在 Discord 自己的登录页；只有会话令牌会存入你的操作系统凭据存储区。
 # Context: sign_in_disclosures
 main-sign-in-disclosures-about-serein = 关于 Serein
 # Context: sign_in_disclosures
 main-sign-in-disclosures-connect-with-this-token = 使用该令牌连接
 # Context: sign_in_disclosures
-main-sign-in-disclosures-for-owners-who-already-hold-a-valid-discord-session-token = 供已持有有效 Discord 会话令牌的用户使用，例如来自另一套已登录的 Serein。此处绝不会用到密码与 2FA，且完全跳过 Discord 的托管登录页。
-# Context: sign_in_disclosures
 main-sign-in-disclosures-forget-saved-login = 清除已保存的登录
 # Context: sign_in_disclosures
 main-sign-in-disclosures-session-token = 会话令牌
-# Context: sign_in_disclosures
-main-sign-in-disclosures-sign-in-with-a-session-token = 使用会话令牌登录
 # Context: sign_in_header
 main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = 继续使用已保存的账户，或登录其他账户。
 # Context: sign_in_header
@@ -1702,6 +1723,8 @@ markdown-confirm-external-link-cancel = 取消
 markdown-confirm-external-link-open-external-link = 要打开外部链接吗？
 # Context: confirm_external_link
 markdown-confirm-external-link-open-in-browser = 在浏览器中开启
+# Context: confirm_external_link
+markdown-confirm-external-link-only-the-start-fits = 链接中只能放入此消息的开头部分，其余内容不会发送。此链接将在默认浏览器中打开。
 # Context: confirm_external_link
 markdown-confirm-external-link-this-destination-opens-in-your-default-browser = 这个链接会用你的默认浏览器开启。
 # Context: show_emoji
@@ -2081,8 +2104,6 @@ profile-edit-show-you-have-unsaved-changes = 你有尚未保存的变更。
 profiles-activity-card-activity-options = 活动选项
 # Context: activity_card
 profiles-activity-card-copy-activity = 复制活动
-# Context: activity_card
-profiles-activity-card-listening-to-spotify = 正在聆听 Spotify
 # Context: activity_row
 profiles-activity-row-show = 显示
 # Context: activity_verb
@@ -2151,6 +2172,7 @@ profiles-more-menu-unblock = 解除屏蔽
 profiles-more-menu-unmute = 取消静音
 # Context: role_chips
 profiles-role-chips-show-remaining-roles = 显示其他身份组
+profiles-role-chips-add-role = 添加身份组
 # Context: server_tag
 profiles-server-tag-server = 服务器
 # Context: server_tag
@@ -2285,6 +2307,12 @@ screen-body-include-the-pointer-in-the-shared-video = 分享画面时包含鼠�
 # Context: body
 screen-body-quality = 品质
 # Context: body
+screen-body-source = 源
+# Context: body
+screen-preview-paused-title = 你的直播仍在进行！
+# Context: body
+screen-preview-paused-body = 我们已暂停此预览以节省资源。
+# Context: body
 screen-body-quality-selection-does-not-require-nitro = 选择品质不需要 Nitro。
 # Context: body
 screen-body-refresh = 刷新
@@ -2296,6 +2324,8 @@ screen-body-send-what-your-mac-plays-along-with-the-screen-serein = 连同画面
 screen-body-share-sound-from-other-apps-even-when-sharing-one-window = 即使只分享一个窗口，也能送出其他应用程序的声音。不含 Serein 本身的音频。
 # Context: body
 screen-body-share-system-audio = 分享系统音频
+# Context: body
+screen-body-share-the-shared-apps-sound-or-other-apps-for-a-screen = 共享所共享应用的声音；共享屏幕时则共享其他所有应用的声音。Serein 自身的音频不会包含在内。
 # Context: body
 screen-body-show-cursor = 显示光标
 # Context: body
@@ -2426,8 +2456,6 @@ search-pane-close = 关闭
 search-pane-hide-matching-text-highlight = 隐藏匹配文字的高亮
 # Context: pane
 search-pane-indexing-is-incomplete-results-may-be-missing = 索引尚未完成，结果可能有遗漏。
-# Context: pane
-search-pane-looking-for-matching-messages = 正在查找匹配的消息。
 # Context: pane
 search-pane-messages-are-unavailable-while-disconnected-or-without-channel-access = 断线或无法访问频道时，消息不可用。
 # Context: pane
@@ -3034,6 +3062,7 @@ server-menu-header-reconnect-to-manage-this-server = 请重新连接以管理此
 server-menu-header-server-menu = 服务器菜单
 # Context: leave_item
 server-menu-leave-item-leave-server = 离开服务器
+server-menu-copy-id-item-copy-server-id = 复制服务器 ID
 # Context: read_item
 server-menu-read-item-mark-as-read = 标为已读
 # Context: all_read_item
@@ -3113,6 +3142,7 @@ server-roles-list-default-permissions-everyone-applies-to-all-server-members = �
     @everyone · 应用于所有服务器成员
 # Context: list
 server-roles-list-delete-role = 删除身份组
+server-roles-list-copy-role-id = 复制身份组 ID
 # Context: list
 server-roles-list-edit-role = 编辑身份组
 # Context: list
@@ -3485,12 +3515,6 @@ settings-activity-reading-programs = 正在读取运行中的程序…
 settings-activity-no-matching-programs = 没有符合条件的程序在运行。
 # Context: activity_settings
 settings-activity-add-game = 新增游戏
-# Context: appearance_menu
-settings-appearance-menu-display = 显示
-# Context: appearance_menu
-settings-appearance-menu-mode = 模式
-# Context: appearance_menu
-settings-appearance-menu-theme = 主题
 # Context: appearance_settings
 settings-appearance-settings-accent = 强调色
 # Context: appearance_settings
@@ -3618,6 +3642,8 @@ slash-commands-composer-choose-a-different-command = 改选其他命令
 slash-commands-composer-command-unavailable-your-arguments-are-kept = 命令不可用。你的参数已保留。
 # Context: footer
 slash-commands-footer-refresh-application-commands = 刷新应用命令
+# Context: list
+slash-commands-list-loading-application-commands = 正在加载应用命令…
 
 ## crates/ui/src/stickers.rs
 # Context: message
@@ -3892,6 +3918,10 @@ timeline-message-actions-delete-message = 删除消息…
 timeline-message-actions-edit-message = 编辑消息
 # Context: message_actions
 timeline-message-actions-extensions = 扩展
+# Context: menu
+extensions-ui-menu-group-user = 用户
+# Context: menu
+extensions-ui-menu-group-conversation = 对话
 # Context: message_actions
 timeline-message-actions-forward = 转发
 # Context: message_actions
@@ -3940,6 +3970,8 @@ timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again =
 timeline-show-with-scroll-loading-messages = 正在加载消息…
 # Context: show_with_scroll
 timeline-show-with-scroll-message-deleted = 消息已删除
+# Context: show_with_scroll
+timeline-show-with-scroll-message-blocked = 已屏蔽的消息
 # Context: show_with_scroll
 timeline-show-with-scroll-message-history-is-unavailable-with-current-permission-information = 依当前权限信息，无法查看消息历史。
 # Context: show_with_scroll
@@ -4112,6 +4144,10 @@ verification-show-one-quick-check = 一次快速检查
 verification-show-verification-required = 需要验证
 # Context: show
 verification-show-verify = 验证
+# Context: show
+verification-show-safer-in-the-official-discord-app = 在官方 Discord 应用中完成此验证更安全。在 Serein 中完成验证后，Discord 可能会要求较新的账户验证手机号码。
+# Context: show
+verification-show-open-discord = 打开 Discord
 
 ## crates/ui/src/video.rs
 # Context: show_player
@@ -4168,8 +4204,6 @@ voice-device-combo-device-unavailable = 设备不可用
 voice-device-default = 系统默认
 # Context: frame
 voice-frame-open-voice = 打开语音
-# Context: gain_controls
-voice-gain-controls-100-is-the-original-level-higher-levels-may-distort = 100% 是原始音量，过高可能失真。
 # Context: labels
 voice-labels-choose-camera = 选择摄像头
 # Context: live_badge
@@ -4271,12 +4305,6 @@ voice-voice-participant-muted-by-server = 被服务器静音
 # Context: voice_participant
 voice-voice-participant-muted-for-you-on-this-device = 在你这台设备上已静音
 # Context: voice_popup_content
-voice-voice-popup-content-choose-an-algorithm-in-all-voice-settings = 请在「所有语音设置」中选择算法。
-# Context: voice_popup_content
-voice-voice-popup-content-deafen-turns-off-incoming-audio-and-mutes-your-microphone-with = 关掉扬声器会停止播放收到的音频，并同时让麦克风静音。
-# Context: voice_popup_content
-voice-voice-popup-content-hold-your-configured-shortcut-when-you-want-to-speak = 想说话时，按住你设置的快捷键。
-# Context: voice_popup_content
 voice-voice-popup-content-install-a-voice-enabled-build-to-use-these-controls = 请安装支持语音的版本以使用这些控件。
 # Context: voice_popup_content
 voice-voice-popup-content-microphone = 麦克风
@@ -4324,6 +4352,10 @@ voice-voice-processing-controls-only-transmit-sound-above-this-level-lower-value
 voice-voice-processing-controls-open-microphone-mute-and-push-to-talk-still-apply = 麦克风开启中。静音与按住说话仍然生效。
 # Context: voice_processing_controls
 voice-voice-processing-controls-push-to-talk = 按住说话
+# Context: voice_processing_controls
+voice-voice-processing-controls-confirm-before-switching-calls = 切换通话前确认
+# Context: voice_processing_controls
+voice-voice-processing-controls-ask-before-leaving-your-current-call-to-join-another = 离开当前通话并加入另一个通话前先询问。
 # Context: voice_processing_controls
 voice-voice-processing-controls-reduce-speaker-audio-picked-up-by-your-microphone = 减少麦克风收到的扬声器声音。
 # Context: voice_processing_controls
@@ -4700,9 +4732,15 @@ profiles-board-empty = 这个看板目前还没有游戏。
 profiles-board-show-more = 查看更多
 profiles-board-show-less = 收起
 profiles-activity-empty = 暂无共享活动。
+profiles-in-voice-server = 位于 { $server }
+profiles-in-voice-join = 加入
+profiles-in-voice-joined = 你已在此语音频道中。
+profiles-in-voice-failed = 请先关闭失败的通话，然后再重新加入。
+profiles-in-voice-unavailable = 你现在无法加入此语音频道。
 profiles-mutuals-empty = 这里没有可显示的内容。
 
 reading-double-click-reaction = 双击回应
+message-preview-limit = 此消息超出原生文本排版的限制。
 
 settings-auto-idle = 离开时转为闲置
 settings-auto-idle-description = 在下列时间内没有键盘或鼠标输入时显示为闲置，锁定电脑时立即切换。通话期间不适用。
@@ -4966,6 +5004,7 @@ profiles-status-clear = 清除状态
 send-throttled-title = 哇，太辣了
 send-throttled-body = 你发送消息太快了！
 send-throttled-dismiss = 关闭提示
+slowmode-enabled = 慢速模式已开启
 profiles-private-profile = 私密资料
 profiles-private-notice = { $name } 的个人资料是私密的，部分信息已隐藏。添加为好友即可查看更多。
 settings-cosmetics-name-styles = 名称样式
@@ -5008,3 +5047,42 @@ new-message-hint = 添加好友以开始私信或群组。
 new-message-no-people-found = 没有匹配的结果。
 new-message-create = 创建消息
 new-message-cancel = 取消
+# Context: moderation
+moderation-menu-timeout = 禁言 { $name }
+# Context: moderation
+moderation-menu-kick = 移出 { $name }
+# Context: moderation
+moderation-menu-ban = 封禁 { $name }
+# Context: moderation
+moderation-timeout-detail = 禁言结束前，对方无法发送消息、添加反应或加入语音频道。
+# Context: moderation
+moderation-kick-detail = 对方可以通过新的邀请重新加入。
+# Context: moderation
+moderation-ban-detail = 封禁解除前，对方无法重新加入。
+# Context: moderation
+moderation-duration-60-seconds = 60 秒
+# Context: moderation
+moderation-remove-timeout = 解除禁言
+# Context: moderation
+moderation-delete-history = 删除消息记录
+# Context: moderation
+moderation-delete-none = 不删除
+# Context: moderation
+moderation-delete-hour = 过去 1 小时
+# Context: moderation
+moderation-delete-day = 过去 24 小时
+# Context: moderation
+moderation-delete-week = 过去 7 天
+# Context: moderation
+moderation-confirm-timeout = 禁言
+# Context: moderation
+moderation-confirm-ban = 封禁
+
+## crates/ui/src/interface_ui.rs
+# Context: interface_tree
+interface-ui-empty = 此插件暂时没有可显示的内容。
+
+group-add-title = 添加朋友到私信
+group-add-subtitle = 选择要添加到此群组的朋友。
+group-add-full = 此群组已达到 10 人上限。
+group-add-confirm = 添加朋友
