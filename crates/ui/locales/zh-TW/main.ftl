@@ -5087,3 +5087,12 @@ timeline-folded-ignored-messages = { $count } 則已忽略的訊息
 timeline-folded-messages-show = 顯示訊息
 # Context: folded_messages
 timeline-folded-messages-hide = 隱藏訊息
+
+# ours: auto-idle setting strings (kept from HEAD)
+settings-auto-idle = 離開時轉為閒置
+settings-auto-idle-description = 在下列時間內沒有鍵盤或滑鼠輸入時顯示為閒置，鎖定電腦時立即切換。通話期間不適用。
+settings-idle-after = 閒置延遲
+settings-idle-after-minutes =
+    { $count ->
+       *[other] { $count } 分鐘
+    }
