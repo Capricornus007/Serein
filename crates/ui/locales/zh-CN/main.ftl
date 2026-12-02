@@ -953,6 +953,12 @@ extensions-ui-card-body-finish-removing-this-extension-and-its-local-data = 完�
 # Context: card_body
 extensions-ui-card-body-open-tool = 开启工具
 # Context: card_body
+extensions-ui-card-body-ungrouped = 不分组显示条目
+# Context: card_body
+extensions-ui-card-body-ungrouped-hint = 将此扩展的条目直接放在菜单、消息工具栏和输入栏中，而不是放在 Extensions 或 Tools 中它的名称下。
+# Context: settings
+extensions-ui-plugin-bar-left = 扩展按钮放在输入栏左侧
+# Context: card_body
 extensions-ui-card-body-plugin = 扩展
 # Context: card_body
 extensions-ui-card-body-remove = 移除
@@ -4742,14 +4748,6 @@ profiles-mutuals-empty = 这里没有可显示的内容。
 reading-double-click-reaction = 双击回应
 message-preview-limit = 此消息超出原生文本排版的限制。
 
-settings-auto-idle = 离开时转为闲置
-settings-auto-idle-description = 在下列时间内没有键盘或鼠标输入时显示为闲置，锁定电脑时立即切换。通话期间不适用。
-settings-idle-after = 闲置延迟
-settings-idle-after-minutes =
-    { $count ->
-       *[other] { $count } 分钟
-    }
-
 ## crates/platform/src/app_menu.rs
 # Context: macos_menu_bar
 app-menu-about = 关于 Serein
@@ -4929,6 +4927,14 @@ text-menu-cut = 剪切
 text-menu-copy = 复制
 text-menu-paste = 粘贴
 text-menu-select-all = 全选
+# Context: text_menu
+spelling-no-suggestions = 没有拼写建议
+# Context: text_menu
+spelling-add-to-dictionary = 添加到词典
+# Context: text_menu
+spelling-check-spelling = 拼写检查
+# Context: text_menu
+spelling-languages = 语言
 # Context: media_box
 forum-composer-attached-files = 已附加 { $count } 个文件
 forum-composer-remove-file = 移除 { $file }
@@ -5014,30 +5020,6 @@ search-overlays-no-matching-content-types = 没有匹配的内容类型
 search-overlays-history = 历史记录
 search-overlays-clear-history = 清除搜索历史
 main-sign-in-rate-limited-detail = Discord 正在限制此次登录。请稍候再试。过早重试可能会延长等待时间。
-# Context: game_mentions
-game-mentions-loading = 正在加载游戏…
-# Context: game_mentions
-game-mentions-header = 符合“@{ $query }”的游戏
-# Context: game_mentions
-game-mentions-unavailable = 游戏当前不可用。
-# Context: game_mentions
-game-mentions-empty = 没有匹配的游戏。
-# Context: game_mentions
-game-mentions-retry = 重试
-# Context: storage_settings
-settings-storage-page-saved-login = 已保存的登录
-# Context: storage_settings
-settings-storage-page-plaintext-login = 以纯文本保存登录（不使用密钥环）
-# Context: storage_settings
-settings-storage-page-plaintext-login-description = 仅在操作系统密钥环（GNOME Keyring、KWallet、Keychain 或 Credential Manager）都无法使用时才会用到。令牌会以未加密的形式存放在 Serein 文件夹内的私人文件中，任何能访问你用户账户的人都能读取。关闭此选项会删除这些文件。
-# Context: voice_member
-voice-server-mute = 服务器静音
-# Context: voice_member
-voice-server-unmute = 取消服务器静音
-# Context: voice_member
-voice-move-to = 移动到
-# Context: voice_member
-voice-disconnect-member = 断开连接
 
 # New message
 new-message-title = 新私信
@@ -5086,3 +5068,22 @@ group-add-title = 添加朋友到私信
 group-add-subtitle = 选择要添加到此群组的朋友。
 group-add-full = 此群组已达到 10 人上限。
 group-add-confirm = 添加朋友
+server-privacy-title = 隐私设置
+server-privacy-dms = 私信
+server-privacy-dms-detail = 允许此服务器中的其他成员向你发送私信
+server-privacy-requests = 消息请求
+server-privacy-requests-detail = 过滤来自你可能不认识的服务器成员的消息。
+server-privacy-activity = 分享我的活动
+server-privacy-activity-detail = 分享我使用的游戏和已连接应用的活动信息，包括我何时以及如何参与。
+server-privacy-joining = 加入活动
+server-privacy-joining-detail = 允许用户在此服务器中加入你的活动。
+server-privacy-done = 完成
+
+# Context: folded_messages
+timeline-folded-blocked-messages = { $count } 条已屏蔽的消息
+# Context: folded_messages
+timeline-folded-ignored-messages = { $count } 条已忽略的消息
+# Context: folded_messages
+timeline-folded-messages-show = 显示消息
+# Context: folded_messages
+timeline-folded-messages-hide = 隐藏消息

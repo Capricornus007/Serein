@@ -17,7 +17,7 @@ The main-document response and candidate origin checks still restrict login to
 https://discord.com. Website-data access requests are allowed only for hcaptcha.com
 or its subdomains embedded in discord.com, while the main page is still Discord.
 The invite-verification view applies the same permission rule while its exact local
-verification page is open, with WebKit's `verification.invalid` registrable domain.
+verification page (`https://discord.com/channels/@me`, never fetched) is open.
 This uses the existing ephemeral sessions and does not enable persistent storage.
 It removes a possible challenge-state blocker; live acceptance and the reported Linux
 QR/CAPTCHA loop remain unverified. Popups, downloads, file choosers, other permission
@@ -34,9 +34,53 @@ Queries are at least 100 ms apart, with one cancellable evaluation and one secre
 frame can only request a query of the main frame. The Linux login and verification webviews
 disable HTML media and Web Audio: a machine without a GStreamer audio sink otherwise crashes
 the web process right after login, which surfaces as a distinct "stopped unexpectedly" status.
-The Linux login webview presents the same browser identity as `client_core::fingerprint`;
-WebKitGTK's default "Safari on Linux" user agent made hCaptcha and Discord reject solved
-login challenges.
+The Linux login webview retains a WebKit/Safari identity. Earlier claims that an
+engine/user-agent mismatch necessarily causes challenge rejection or restrictions
+were unverified.
+
+**Transport identity (unofficial; compared with a recorded desktop session).** Native REST,
+uploads, Gateway and voice WebSockets, and Discord CDN downloads use a shared desktop-style
+profile from `client_core::fingerprint`. On November 19 the owner's official macOS client
+(0.0.423, Electron 44.10.2, Chromium 152) was recorded on a burner account; see the
+[compatibility notes](discord-compatibility.md#desktop-client-recording--november-19).
+Serein now matches its super-properties field for field (OS version and SDK version,
+architectures, `has_client_mods`, a per-launch `client_launch_id`, the web build read from
+Discord's `/app` page at launch, the macOS
+native build number, and on Linux the desktop, distribution, packaging and session type),
+calls REST and the Gateway at v9, and sends the identify extras of a non-fast-connect start.
+It advertises Electron 44.10.2 and Chromium 152.0.7977.169 with wreq-util's Chromium 152
+handshake, less the `trust_anchors` extension that Electron did not send; the resulting TCP
+ClientHello matched the recorded client's in every field except the ECH GREASE length, which
+the real client varies per connection. That profile and the BoringSSL it needs exist only on
+upstream branches, so wreq, wreq-util and btls are pinned git revisions (see `Cargo.toml`).
+The real client reaches the API over HTTP/3, which wreq lacks; ETF encoding and zstd
+compression are not used either. Since November 20 the identity also carries
+`launch_signature`, the focus state, the heartbeat session and the identify `capabilities`;
+see the [Gateway identity notes](discord-compatibility.md#desktop-gateway-identity--november-20).
+REST also carries the Discord-issued installation ID as `X-Installation-ID`, and the Gateway identify
+carries it as `installation_id`; with Discord's own cookies these keep one device across launches
+(see [storage policy](storage-policy.md#discord-device-state-november-13-2026)). Captchas for
+joins, DMs, friend requests and messages are offered in Serein with a warning that completing them
+in the official client is safer: a new account reported a phone-verification request after one
+was solved here (cause unverified).
+See [compatibility notes](discord-compatibility.md#desktop-metadata-reference--november-12)
+for the partial profile and omissions.
+
+Temporary login and CAPTCHA views retain separate engine identities: Safari 26.4
+on macOS/Linux WebKit and Chrome 149 on Windows WebView2. Native submission uses
+the desktop profile. The interoperability and account-risk effects of this
+difference are unknown. These profiles were not validated against current
+Electron/browser captures and do not prove Discord accepts the client or that
+enforcement stops.
+
+Locale/timezone come from the OS with en-US/UTC fallbacks. Startup sends no
+`GET /users/@me` or `GET /gateway`; accepted READY supplies the account identity.
+Settings writers wait for that accepted identity, so saved-login account checks
+complete before any presence, idle-timeout or activity-sharing settings write.
+Hosts other than Discord (updater, extension downloads, external uploads, third-party
+media) get no emulation; the updater and external uploads send a `Serein/x.y` user agent. Certificates are verified against the Chromium
+Root Store bundled with wreq, not the operating system trust store, so a TLS-inspecting proxy
+whose root is installed only in the OS is rejected.
 
 Close/drop invalidates pending results, clears the secret/scripts/handler, cancels evaluation,
 stops loading, terminates the ephemeral web process and destroys the GTK window. GLib pumping
@@ -51,11 +95,55 @@ Live Discord login remains unverified. The same flushing is applied to invite ve
 its reported X11 freeze and timeout still require testing on the affected Linux device.
 These are implemented limits, not measured teardown/storage or live login compatibility.
 
-Serein uses Discord’s official login page in a temporary platform webview, not OAuth. The credential handoff is unofficial and live-unverified; see the compatibility matrix. Complete authentication yourself, in the application. Never send passwords, tokens, MFA codes, QR screenshots, or private message contents to the coding agent, issues, logs, or CI.
+**Native sign-in (unofficial, live-unverified; November 19, 2026).** The sign-in screen is
+Serein's own form: email or phone number and password, the MFA step (authenticator app, SMS
+or backup code) and a QR code for the Discord mobile app. It sends the unauthenticated
+requests Discord's login page sends (`POST /auth/login`, `/auth/mfa/{totp,sms,backup}`,
+`/auth/mfa/sms/send`, `/users/@me/remote-auth/login`, and the remote-auth v2 socket at
+`remote-auth-gateway.discord.gg`) with the transport identity above, so the session is issued
+to the client that then uses it. The earlier flow obtained it in a webview with a different
+engine identity; whether that difference caused the session rejections in issue #1003 is
+unverified. Wire shapes follow SakuraCord's sign-in (commit `aa8a3da8`) and
+discord-userdoccers; no code was copied.
+
+- When the form opens Serein makes the login page's opening requests, as the recorded
+  client does: `GET /experiments` (whose answer carries the fingerprint, sent as
+  `X-Fingerprint` from then on) and `GET /auth/location-metadata`. The fingerprint is issued
+  by Discord, never made up, and sign-in proceeds without it; it is kept in memory for one
+  sign-in screen only. The login page asks for no installation ID.
+- Every request is one attempt. Nothing is retried on its own. A rate limit holds back
+  both the form and the QR code until Discord's wait has passed.
+- One attempt runs at a time. Submitting the form stops the QR code until that attempt
+  ends, and a scanned code disables the form, so neither can answer the other's challenge
+  or sign in a different account behind it.
+- A 2xx answer that lists `required_actions` (for example `update_password`) is not used;
+  the user is sent to the hosted page to finish that step.
+- hCaptcha appears only when a sign-in answer asks for it, in the existing verification
+  view, and is solved by the user. The request is replayed once with the answer; a second
+  challenge stops the attempt.
+- The password and codes live in zeroized memory and are never written anywhere. The
+  password is wiped when its attempt ends (refusal, cancelled challenge, MFA step reached)
+  and the fields keep no undo history. Copies inside the HTTP and TLS stack are outside
+  this guarantee. Failures are fixed labels; Discord's response text is not shown or logged.
+- The QR session uses a one-use 2048-bit RSA key generated by the linked BoringSSL. The
+  socket never carries the token: an approved login yields a ticket, and REST returns the
+  token encrypted to that key (RSA-OAEP, SHA-256). The code's fingerprint must be the
+  SHA-256 of that key, the handshake steps are taken once and in order, and a missed
+  heartbeat acknowledgement ends the session. A code that expires unscanned (close 4003 or
+  Discord's `timeout_ms`) or is declined on the phone is replaced at most four times, then
+  waits for the user, so an unattended sign-in screen stops opening sockets. Any other
+  close is a failure and is not renewed. The socket is not routed through a configured
+  proxy, like the Gateway.
+- A security key or passkey cannot be used in the native form. "Web login" under the
+  card opens the hosted login webview described below, which is otherwise unchanged.
+- "New login location" (`ACCOUNT_LOGIN_VERIFICATION_EMAIL`) asks the user to open Discord's
+  email link and log in again. Password reset opens discord.com in the browser.
+
+The hosted login page in a temporary platform webview, not OAuth, remains as that fallback. The credential handoff is unofficial and live-unverified; see the compatibility matrix. Complete authentication yourself, in the application. Never send passwords, tokens, MFA codes, QR screenshots, or private message contents to the coding agent, issues, logs, or CI.
 
 1. Build `cargo run --locked` on a supported platform. Use a private conversation controlled by the account owner. The owner enables the private-test acknowledgment and presses **Sign in with Discord**.
-2. Complete one of the real login methods available in Discord’s page. Do not bypass a challenge or spoof a fingerprint if Discord rejects the engine. Cancel if the page or handoff is unsupported. The webview expires after ten minutes and closes when it supplies a candidate token.
-3. Native REST verifies `/users/@me`, rejects a bot account, retrieves the gateway location, and waits for normal-user READY. A socket opening is not authentication success. The token is saved in the OS credential store only after readiness; if saving fails, the UI reports session-only login unless the owner explicitly enabled the plaintext fallback in Settings › Storage. That opt-in saves bounded, unencrypted login files and warns about local access; see [storage policy](storage-policy.md). On a desktop without any OS credential store (Linux with no Secret Service provider such as GNOME Keyring, KWallet or KeePassXC), sign-in still works session-only: startup and the post-login notice say to install a keyring. A Gateway expiry keeps the saved credential; only explicit logout or Forget account deletes it, and a successful owner re-login replaces it after READY. When no Secret Service answers, Serein D-Bus-activates `org.kde.kwalletd6`/`kwalletd5` and retries store discovery rather than caching failure for the whole run.
+2. Complete one of the real login methods available in Discord’s page. Do not bypass a challenge, and do not change the webview's engine identity or the identity described above to get past a rejection. Cancel if the page or handoff is unsupported. The webview expires after ten minutes and closes when it supplies a candidate token.
+3. Native REST verifies `/users/@me`, rejects a bot account, retrieves the gateway location, and waits for normal-user READY. A socket opening is not authentication success. The token is saved in the OS credential store only after readiness; if a keyring exists but saving fails, the UI reports session-only login. On a desktop without any OS credential store (Linux with no Secret Service provider such as GNOME Keyring, KWallet or KeePassXC), the login is saved to a bounded, private, unencrypted file instead and the post-login status says so; see [storage policy](storage-policy.md). Expiry cleanup does not report a removal failure for a store that does not exist. When no Secret Service answers, Serein D-Bus-activates `org.kde.kwalletd6`/`kwalletd5` (KWallet is often not activatable as `org.freedesktop.secrets` outside Plasma) and retries the store at most every 15 seconds rather than for the rest of the run; KWallet's Secret Service integration must be enabled (unverified on a live KDE desktop). `AUTH_SESSION_CHANGE` only updates the auth-session hash and does not end the session; revocation is HTTP 401 or Gateway close 4004.
 4. Choose the existing private channel/DM. Load one 50-message page. Deliberately compose and send one short test message. Verify it appears in an official Discord client. Reply from that official client and verify the reply appears natively through Gateway. Do not count an offline fixture, matching text, or a bot reply as success.
 5. In the same conversation, verify an edit, deletion, HTTP/Gateway confirmation ordering, permission rejection if available, disconnect/resume and non-resumable reload. Keep traffic small; run stress tests only against synthetic transports.
 6. Quit after local saves finish. Relaunch and verify credential-store restoration and saved draft recovery without opening the webview. Inspect recovered drafts before sending: an interrupted send can have succeeded remotely.
@@ -65,7 +153,7 @@ Record only date, OS/build, methods tested, pass/fail and redacted failure categ
 
 Every build's sign-in screen also offers "Sign in with a token": the owner pastes a session token they already hold, for example from another signed-in Serein install. It skips Discord's hosted login page entirely, still requires the owner-authorization checkbox, still validates through `SessionSecret::from_owner_input` (which drops surrounding whitespace and one pair of surrounding double quotes, as browser storage displays the value), and is saved to the OS credential store the same way a normal login is. It never reads or extracts a credential from another application.
 
-Saved-login startup reports credential lookup separately from Discord connection. A found credential advances the status immediately; absent/invalid outcomes remain visible. Unavailable or timed-out keyring lookups expose **Retry saved login**, so a late-starting Secret Service/KWallet can recover without opening a new login flow. The UI stops awaiting each lookup after 10 seconds and permits manual hosted login. Manual login, preview, explicit logout and timeout discard late lookup results. Native login credential IO uses one bounded worker (one active job and one queued job), with a five-second wait per operation. Expired queued work is skipped; a native operation already in progress may finish later. Empty authority markers prevent late or older OS writes from reviving an explicitly deleted login; connection expiry never creates one. Plaintext fallback is disabled unless explicitly enabled; proxy credentials remain OS-store-only.
+Saved-login startup reports credential lookup separately from Discord connection. A found credential advances the status immediately; absent/invalid/unavailable outcomes remain visible. The UI stops awaiting lookup after 10 seconds and permits manual hosted login. Manual login, preview, logout and timeout discard late lookup results. Native login credential IO uses one bounded worker (one active job and one queued job), with a five-second wait per operation. Expired queued work is skipped; a native operation already in progress may finish later. Plaintext IO and cleanup continue on the credential coordinator after that wait. Empty authority markers prevent late or older OS writes from reviving a deleted plaintext login or a logged-out session. Plaintext fallback applies only when no OS credential store exists; proxy credentials remain OS-store-only.
 
 Gateway login keeps optional voice identity metadata within 4,096 entries / 1 MiB per cache.
 Extra referenced users or merged members are omitted from that cache; eligible voice participants
