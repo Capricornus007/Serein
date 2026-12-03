@@ -75,6 +75,28 @@ Approximation used instead: audit each divergence against its source of truth, c
 declaration side of every symbol the callers use, and confirm the production feature graph plus the
 `#[cfg(feature = "demo")]` guards.
 
+### Full-tree reconciliation against `upstream/main`
+
+After the repeated rounds, the divergence was enumerated for every `.rs` file in the workspace
+rather than crate by crate: 16 files differ from `59925a0f`, and each was classified as either a
+deliberate fork choice or a defect.
+
+| Divergent file | Disposition |
+| -------------- | ----------- |
+| `apps/desktop/examples/profile_preview.rs` | fork's `--voice-ptt` offline fixture (case 11) |
+| `crates/platform/src/hotkeys.rs` | the `needless_bool` fix (Linux tail expression) |
+| `crates/client-core/src/permissions.rs` | `own_roles_in_guild` + `live_member_name_color` added for the merged `ui` |
+| `crates/local-store/src/lib.rs` | `grouped_plugins` + `plugin_bar_left` (case 7) |
+| `crates/ui/src/timeline.rs` | `typing::overlay` call without the dropped `dense` parameter |
+| `crates/ui/src/typing.rs` | fork's `typing.rs` signature; upstream's two role-color tests need the removed `composer_status` feature |
+| `crates/discord-api/src/server_admin.rs`, `crates/discord-voice/src/video_receive.rs`, `crates/extensions/src/discovery.rs`, `crates/ui/src/group_menu.rs`, `crates/ui/src/search.rs`, `tools/xtask/src/main.rs`, `extensions/sdk/src/lib.rs` | fork-side differences upstream does not have; no caller references a missing symbol |
+| `crates/extensions/tests/app_contract.rs`, `crates/extensions/tests/sdk.rs` | fork's tests; upstream's added cases cover features this fork removed |
+| `extensions/sdk/src/interface_tweaks.rs` | `BackgroundEffectsOutput` belongs to the removed `background_effects` capability and is unreferenced |
+
+Running the exact `xtask` gate (`cargo clippy --locked -p <crate> --all-targets -- -D warnings`)
+over all 14 locally compilable crates returns clean, including `platform` and `ui`, which closes
+the lint class that the plain `clippy` sweep missed because it does not deny warnings.
+
 ## Rounds against `native-client`
 
 | run | commit | conclusion | caused |
