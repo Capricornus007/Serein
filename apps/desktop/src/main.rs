@@ -58,6 +58,7 @@ mod server_settings_demo;
 mod sign_in;
 #[cfg(feature = "demo")]
 mod slash_demo;
+mod spelling;
 mod spotify;
 mod startup;
 mod sticker_upload;
@@ -1167,6 +1168,7 @@ struct Desktop {
 	game_activity: toggle_setting::Settings,
 	game_mentions: game_mentions::Loader,
 	registered_games: registered_games::Registered,
+	spelling: spelling::Spelling,
 	tray_setting: toggle_setting::Settings,
 	startup: startup::Startup,
 	/// Set by the startup G-SYNC check; taken once to offer the steady refresh rate.
@@ -1190,6 +1192,10 @@ struct Desktop {
 	/// `--demo-reply`: keeps two synthetic typists active on the selected fixture channel.
 	#[cfg(feature = "demo")]
 	demo_typing: bool,
+	/// `--demo-voice-ptt`: holds push-to-talk in the voice fixture so the local speaking
+	/// ring renders offline; no real key, transport or audio device.
+	#[cfg(feature = "demo")]
+	demo_ptt_held: bool,
 	/// `--demo-loading`: fetches stay unanswered; see `demo_fetch` and `hold_demo_loading`.
 	#[cfg(feature = "demo")]
 	demo_loading: bool,
@@ -1220,8 +1226,6 @@ struct Desktop {
 	/// Saved account awaiting the owner's confirmation before it is forgotten.
 	confirming_forget: Option<model::Id>,
 	credential_status: &'static str,
-	/// A transient keyring failure can be retried without opening a new login flow.
-	credential_retry_available: bool,
 	/// Why the last connection ended, kept for the diagnostics report after it is dropped.
 	last_stop: Option<SessionStop>,
 	/// Until when the sign-in failure copy button reads "Copied".
@@ -1745,6 +1749,8 @@ fn align_undecorated_surface(window: &winit::window::Window) {
 }
 
 impl Desktop {
+	/// Installs fonts, emoji, icons, and the design theme, then starts the runtime and background stores.
+	/// In demo mode it loads fixture state instead; fails if emoji assets or the runtime cannot load.
 	fn new(
 		cc: &eframe::CreationContext<'_>,
 		demo: bool,
@@ -1794,6 +1800,8 @@ impl Desktop {
 		}
 		let mut state = State::default();
 		#[cfg(feature = "demo")]
+		let demo_voice_ptt = std::env::args().any(|arg| arg == "--demo-voice-ptt");
+		#[cfg(feature = "demo")]
 		if demo {
 			state = {
 				if std::env::args().any(|arg| arg == "--demo-slash-commands") {
@@ -1827,12 +1835,13 @@ impl Desktop {
 					test_support::message_links_demo_state()
 				} else if std::env::args().any(|arg| arg == "--demo-notifications") {
 					test_support::notification_demo_state()
-				} else if std::env::args().any(|arg| {
-					matches!(
-						arg.as_str(),
-						"--demo-voice" | "--demo-voice-failed" | "--demo-voice-video"
-					)
-				}) {
+				} else if demo_voice_ptt
+					|| std::env::args().any(|arg| {
+						matches!(
+							arg.as_str(),
+							"--demo-voice" | "--demo-voice-failed" | "--demo-voice-video"
+						)
+					}) {
 					test_support::voice_demo_state()
 				} else if std::env::args().any(|arg| arg == "--demo-existing-call") {
 					test_support::existing_call_demo_state()
@@ -2067,6 +2076,11 @@ impl Desktop {
 		if demo {
 			// Fixtures never show first-run setup unless a capture asks for it.
 			messaging.setup_pending = false;
+			// After app_settings.apply, which restores the saved push-to-talk preference:
+			// the voice-ptt fixture holds push-to-talk so the local ring renders offline.
+			if demo_voice_ptt {
+				messaging.voice_push_to_talk = true;
+			}
 			messaging.reading_preferences.compact_messages =
 				std::env::args().any(|arg| arg == "--demo-compact");
 			if let Some(step) = std::env::args().find_map(|arg| {
@@ -2202,9 +2216,12 @@ impl Desktop {
 			let texture =
 				cc.egui_ctx
 					.load_texture("synthetic-stream", image, egui::TextureOptions::LINEAR);
-			messaging.voice_stream_view = Some(egui::load::SizedTexture::from_handle(&texture));
+			messaging.voice_streams[0] = ui::WatchedStream {
+				streamer: Some(peer),
+				texture: Some(egui::load::SizedTexture::from_handle(&texture)),
+				status: "Watching the stream",
+			};
 			demo_textures.push(texture);
-			messaging.voice_stream_status = "Watching the stream";
 			// `--demo-focus` additionally opens the enlarged stage layout.
 			if std::env::args().any(|arg| arg == "--demo-focus") {
 				messaging.voice_focus = Some(ui::StageFocus::Stream(peer));
@@ -2344,6 +2361,8 @@ impl Desktop {
 		}
 		#[cfg(feature = "demo")]
 		let demo_typing = demo && std::env::args().any(|arg| arg == "--demo-reply");
+		#[cfg(feature = "demo")]
+		let demo_ptt_held = demo && demo_voice_ptt;
 		#[cfg(feature = "demo")]
 		if demo_typing {
 			// Reply bar plus an active typing row on the fixture conversation, for screenshots.
@@ -2636,6 +2655,18 @@ impl Desktop {
 			messaging.preview_server_notifications(&mut state, guild);
 		}
 		#[cfg(feature = "demo")]
+		if demo
+			&& std::env::args().any(|arg| arg == "--demo-server-privacy")
+			&& let Some(guild) = state.guilds.first().map(|g| g.id)
+		{
+			// DMs off shows the dependent message request switch dimmed.
+			state.request_messaging_permissions();
+			state.update_messaging_permissions(
+				model::messaging_permissions::Change::AllowGuildDms(guild, false),
+			);
+			messaging.preview_server_privacy(&mut state, guild);
+		}
+		#[cfg(feature = "demo")]
 		if demo_loading {
 			// Withhold artwork before the first frame paints it; the per-frame hold keeps it so.
 			if !demo_loading_partial {
@@ -2820,6 +2851,11 @@ impl Desktop {
 			} else {
 				registered_games::Registered::load()
 			},
+			spelling: if demo {
+				spelling::Spelling::default()
+			} else {
+				spelling::Spelling::start(&cc.egui_ctx)
+			},
 			tray_setting,
 			startup,
 			gsync,
@@ -2836,6 +2872,8 @@ impl Desktop {
 			tray_error: None,
 			#[cfg(feature = "demo")]
 			demo_typing,
+			#[cfg(feature = "demo")]
+			demo_ptt_held,
 			#[cfg(feature = "demo")]
 			demo_loading,
 			#[cfg(feature = "demo")]
@@ -3614,6 +3652,8 @@ impl Desktop {
 			.toasts
 			.push(ui::design::Level::Info, "Custom status cleared");
 	}
+	/// Refreshes the local game activity and sharing state, queuing a cache save when the preference
+	/// changes. Demo mode substitutes a fixed preview activity; repaints only when visible state changes.
 	fn sync_game_activity(&mut self, ctx: &egui::Context) {
 		let previous_sharing = (
 			self.messaging.discord_activity_sharing,
@@ -6414,6 +6454,9 @@ impl eframe::App for Desktop {
 		);
 		self.messaging.sync_reading_zoom(ctx);
 		self.poll(ctx);
+		if !self.fixture_only {
+			self.spelling.sync(&mut self.messaging);
+		}
 		#[cfg(feature = "demo")]
 		if self.demo_loading {
 			self.hold_demo_loading();
@@ -6729,8 +6772,15 @@ impl eframe::App for Desktop {
 			}
 		}
 		let talking = self.messaging.voice_push_to_talk && self.state.voice.active.is_some();
-		let held =
-			talking && (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
+		// The voice fixture holds push-to-talk synthetically; real keybinds are unchanged.
+		#[cfg(feature = "demo")]
+		let demo_held = self.demo_ptt_held;
+		#[cfg(not(feature = "demo"))]
+		let demo_held = false;
+		let held = talking
+			&& (self.messaging.push_to_talk_down(ctx)
+				|| self.hotkeys.push_to_talk_down()
+				|| demo_held);
 		let now = std::time::Instant::now();
 		let chords: Vec<_> = self
 			.messaging
