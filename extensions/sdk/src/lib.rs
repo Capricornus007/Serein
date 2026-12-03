@@ -98,6 +98,8 @@ pub enum MessageEventKind {
 	Create,
 	Update,
 	Delete,
+	/// A loaded text message entered the visible conversation.
+	Shown,
 }
 
 /// Bounded, live message metadata. Delete events contain IDs only; updates may be partial.
