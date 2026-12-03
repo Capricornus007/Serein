@@ -1,22 +1,28 @@
-name: Nix test build
-on:
-  push:
-    branches: [main]
-    paths:
-      - "flake.*"
-      - "packaging/nix/**"
-      - ".github/workflows/nix.yml"
-      - "**/Cargo.*"
-      - "rust-toolchain.toml"
-      - "crates/**"
-      - "apps/**"
-      - "vendor/**"
-      - "packaging/**"
-      - "assets/**"
-      - "LICENSE*"
-      - "THIRD_PARTY_NOTICES.md"
-      - "README.md"
-  workflow_dispatch:
+# 2026-12-03：這個 workflow 是同步上游 242 筆（6e16a4c0）時被帶進來的，
+# 不是我方引入的建設。使用者的機器是 MLFS（Linux From Scratch，自行從源碼建的
+# 系統、pacman 管理套件），他不接受容器/snap/flatpak 一類的隔離封裝，nix 同理
+# ——它對本專案沒有用途，只會持續紅燈吵鬧。
+# 選擇「保留檔案但不自動觸發」而非刪檔：上游同步時若刪檔，每次都要重新處理衝突。
+# 若日後真的要在 nix 上發行，把下面那行的註解去掉即可。
+name: Nix test build (disabled)
+#on:
+#  push:
+#    branches: [main]
+#    paths:
+#      - "flake.*"
+#      - "packaging/nix/**"
+#      - ".github/workflows/nix.yml"
+#      - "**/Cargo.*"
+#      - "rust-toolchain.toml"
+#      - "crates/**"
+#      - "apps/**"
+#      - "vendor/**"
+#      - "packaging/**"
+#      - "assets/**"
+#      - "LICENSE*"
+#      - "THIRD_PARTY_NOTICES.md"
+#      - "README.md"
+#  workflow_dispatch:
 
 concurrency:
   group: nix-test-build-${{ github.workflow }}-${{ github.ref }}
