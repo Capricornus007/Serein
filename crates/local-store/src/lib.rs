@@ -166,6 +166,12 @@ pub struct AppPreferences {
 	/// First-run setup finished or skipped; absent in older preferences, so existing installs
 	/// see it once too.
 	pub setup_done: bool,
+	/// Plugin IDs whose menu, toolbar and composer entries stay grouped under the plugin's name
+	/// instead of where the plugin placed them; absent in older preferences, so every plugin
+	/// starts ungrouped. At most 64 IDs.
+	pub grouped_plugins: Vec<String>,
+	/// Plugin composer bar buttons sit next to the attach button instead of GIF and emoji.
+	pub plugin_bar_left: bool,
 }
 impl Default for AppPreferences {
 	fn default() -> Self {
@@ -217,6 +223,8 @@ impl Default for AppPreferences {
 			time_format: Default::default(),
 			diagnostics_log: diagnostics::Level::Off,
 			setup_done: false,
+			grouped_plugins: Vec::new(),
+			plugin_bar_left: false,
 		}
 	}
 }
@@ -241,6 +249,11 @@ impl AppPreferences {
 			&& self.user_volumes.len() <= 64
 			&& self.user_volumes.iter().all(|(_, volume)| *volume <= 200)
 			&& self.muted_users.len() <= 64
+			&& self.grouped_plugins.len() <= 64
+			&& self
+				.grouped_plugins
+				.iter()
+				.all(|id| !id.is_empty() && id.len() <= 128)
 			&& self.keybinds.is_valid()
 			&& self.image_cache.is_valid()
 			&& self.text_sizes.is_valid()
