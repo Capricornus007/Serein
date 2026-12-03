@@ -149,7 +149,9 @@ impl Desktop {
 				.retain(|saved| Some(saved.id) != old_account);
 		}
 		if let Err(error) = extension_logout {
-			self.messaging.extensions.status = error;
+			self.messaging
+				.extensions
+				.notify(ui::design::Level::Error, error);
 			self.cache_error = true;
 			self.cache_status = "Extension account data removal could not be queued";
 		}
@@ -885,7 +887,8 @@ impl Desktop {
 			|| self.cache_pending > 0
 			|| self.cache_clears.pending();
 		let show = attention
-			|| busy || self.state.status != "Disconnected"
+			|| busy
+			|| self.state.status != "Disconnected"
 			|| (!self.fixture_only
 				&& self.credential_status != "Checking saved login…"
 				&& !self.credential_status.is_empty());
@@ -949,8 +952,8 @@ impl Desktop {
 							);
 						}
 						if self.credential_retry_available
-							&& !busy && ui::design::secondary_button(ui, "Retry saved login")
-							.clicked()
+							&& !busy
+							&& ui::design::secondary_button(ui, "Retry saved login").clicked()
 						{
 							let started = self.store.as_mut().is_some_and(|store| {
 								store.load(self.state.generation, std::time::Instant::now())

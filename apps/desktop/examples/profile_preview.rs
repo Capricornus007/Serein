@@ -870,7 +870,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			| "storage"
 			| "updates"
 			| "general"
-			| "chat" | "language"
+			| "chat"
+			| "language"
 			| "notifications"
 			| "keybinds"
 			| "extensions"
@@ -884,7 +885,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			| "server-invites"
 			| "server-integrations"
 			| "server-audit-log"
-			| "forum" | "forum-post"
+			| "forum"
+			| "forum-post"
 			| "forum-gallery"
 			| "forum-settings"
 			| "friends"
@@ -1199,6 +1201,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			messaging.startup_available = platform::startup::available();
 			messaging.startup_enabled = args.iter().any(|arg| arg == "--startup-enabled");
 			messaging.startup_minimized = args.iter().any(|arg| arg == "--startup-minimized");
+			if voice_ptt {
+				messaging.voice_push_to_talk = true;
+				messaging.voice_ptt_active = true;
+				// Mirror the desktop poll's push-to-talk presentation so the fixture lights
+				// the local ring only while an eligible transmission is open. The derivation
+				// itself is verified offline by the desktop voice poll test.
+				if let Some(call) = &state.voice.active
+					&& matches!(
+						call.phase,
+						client_core::voice::Phase::Connected | client_core::voice::Phase::Waiting
+					)
+					&& !call.muted
+					&& !call.deafened
+					&& !call.server_muted
+					&& !call.server_deafened
+					&& state.can_speak(call.channel)
+					&& let Some(own) = state.user.as_ref()
+				{
+					messaging.voice_speaking.push(own.id);
+				}
+			}
 			if page == "friends" {
 				messaging.preview_friends_tab(&friends_tab);
 			} else if page == "forum" {
@@ -1217,9 +1240,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			} else if matches!(
 				page.as_str(),
 				"member-tags"
-					| "dm-tags" | "dm-intro"
+					| "dm-tags"
+					| "dm-intro"
 					| "channel-intro"
-					| "post-intro" | "markdown"
+					| "post-intro"
+					| "markdown"
 					| "channel-links"
 					| "channel-link-replies"
 					| "embeds"

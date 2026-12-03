@@ -177,17 +177,18 @@ impl Permissions {
 							&& roles.iter().all(|role| {
 								role.name.chars().count() <= 100 && role.colors().valid()
 							})
-					}) && g
-					.member
-					.as_ref()
-					.is_none_or(|member| member.roles.len() <= 512)
-			}) && self.channels.values().all(|c| {
-			c.id.0 != 0
-				&& c.guild.0 != 0
-				&& c.overwrites
-					.as_ref()
-					.is_none_or(|overwrites| overwrites.len() <= 1000)
-		})
+					})
+					&& g.member
+						.as_ref()
+						.is_none_or(|member| member.roles.len() <= 512)
+			})
+			&& self.channels.values().all(|c| {
+				c.id.0 != 0
+					&& c.guild.0 != 0
+					&& c.overwrites
+						.as_ref()
+						.is_none_or(|overwrites| overwrites.len() <= 1000)
+			})
 	}
 	pub fn replace(&mut self, snapshot: p::Snapshot) -> Result<(), &'static str> {
 		let mut next = Self::default();
@@ -577,6 +578,20 @@ impl State {
 				view.rows.iter().find(|member| member.user.id == user)
 			})?;
 		Some(member.roles.as_slice())
+	}
+	fn own_roles_in_guild(&self, guild: Id, user: Id) -> Option<&[Id]> {
+		self.user.as_ref().filter(|own| own.id == user)?;
+		Some(&self.permissions.guilds.get(&guild)?.member.as_ref()?.roles)
+	}
+	/// Primary color of the highest colored role on the member's current assignment.
+	pub fn live_member_name_color(&self, channel: Id, user: Id) -> Option<u32> {
+		let guild = self.channel(channel)?.guild?;
+		let roles = self
+			.own_roles_in_guild(guild, user)
+			.or_else(|| self.live_member_roles(guild, channel, user))?;
+		self.display_roles(guild, roles)
+			.1
+			.map(|role| role.colors().primary)
 	}
 	fn display_roles(
 		&self,
@@ -1117,7 +1132,8 @@ mod tests {
 		let decide = |now| {
 			store
 				.effective(Id(2), &guild, Id(3), Some(&[]), now)
-				.unwrap() & p::SEND_MESSAGES
+				.unwrap()
+				& p::SEND_MESSAGES
 				!= 0
 		};
 		assert!(!decide(90));

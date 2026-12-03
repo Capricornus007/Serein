@@ -28,6 +28,43 @@ fn permission_mutes_microphone(
 			&& !(push_to_talk && ptt_active))
 }
 
+/// The microphone transmission gate, shared by the live controls and the local
+/// speaking presentation so the ring never claims a transmission the gates forbid.
+/// SPEAK is covered here through `permission_mutes_microphone` (`!state.can_speak`),
+/// the same check the live path passes to `set_input_enabled`.
+fn microphone_muted(state: &State, call: &voice::Call, ui: &ui::MessagingUi) -> bool {
+	call.muted
+		|| permission_mutes_microphone(
+			state,
+			call.channel,
+			ui.voice_push_to_talk,
+			ui.voice_ptt_active,
+		)
+		|| call.server_muted
+		|| call.deafened
+		|| call.server_deafened
+		|| (ui.voice_push_to_talk && !ui.voice_ptt_active)
+		|| ui.voice_ptm_active
+}
+
+/// Whether an eligible push-to-talk transmission lights the local speaking ring even in
+/// silence. `audio_ready` is the live call's acknowledged device readiness, or `state.demo`
+/// for the offline fixture (no transport): a device change keeps the call connected while
+/// replacement streams open, and the ring must stay off until capture actually resumes.
+fn ptt_lights_local_ring(
+	state: &State,
+	call: &voice::Call,
+	ui: &ui::MessagingUi,
+	audio_ready: bool,
+) -> bool {
+	ui.voice_push_to_talk
+		&& ui.voice_ptt_active
+		&& matches!(call.phase, Phase::Connected | Phase::Waiting)
+		&& !microphone_muted(state, call, ui)
+		&& !ui.voice_microphone_unavailable
+		&& audio_ready
+}
+
 fn negotiated_media(confirmed: bool, media_ready: bool) -> bool {
 	confirmed && media_ready
 }
@@ -640,7 +677,8 @@ impl Voice {
 								call.phase,
 								Phase::Connecting
 									| Phase::ConnectingTransport
-									| Phase::Discovering | Phase::Securing
+									| Phase::Discovering
+									| Phase::Securing
 							)
 					})
 			});
@@ -663,11 +701,10 @@ impl Voice {
 					call.channel == live.channel
 						&& call.request == live.request
 						&& call.phase != Phase::Failed
-				}) && live
-				.negotiation
-				.as_ref()
-				.is_some_and(|pending| pending.accepts_confirmation(*channel, *request, *revision))
-			{
+				})
+				&& live.negotiation.as_ref().is_some_and(|pending| {
+					pending.accepts_confirmation(*channel, *request, *revision)
+				}) {
 				live.negotiation = None; // Zeroize the extra negotiation credentials now.
 				live.audio
 					.set_ready(negotiated_media(true, live.media_ready));
@@ -682,10 +719,11 @@ impl Voice {
 					call.channel == live.channel
 						&& call.request == live.request
 						&& call.phase != Phase::Failed
-				}) && live
-				.negotiation
-				.as_ref()
-				.is_some_and(|pending| pending.changed(event))
+				})
+				&& live
+					.negotiation
+					.as_ref()
+					.is_some_and(|pending| pending.changed(event))
 		});
 		if restart {
 			let pending = self.live.as_mut().unwrap().negotiation.take();
@@ -1218,8 +1256,10 @@ impl Voice {
 					call.channel,
 					ui.voice_push_to_talk,
 					ui.voice_ptt_active,
-				) || call.server_muted
-				|| deafened || (ui.voice_push_to_talk && !ui.voice_ptt_active)
+				)
+				|| call.server_muted
+				|| deafened
+				|| (ui.voice_push_to_talk && !ui.voice_ptt_active)
 				|| ui.voice_ptm_active;
 			live.audio.set_controls(muted, deafened);
 			live.audio.set_processing(ui.voice_processing.effective());
@@ -1233,12 +1273,18 @@ impl Voice {
 				.effective()
 				.sensitivity_db
 				.unwrap_or(-70);
+			let microphone = ui.voice_microphone_quality;
+			let channel_bitrate = state
+				.channel(call.channel)
+				.and_then(|channel| channel.bitrate);
 			live.controls.send_if_modified(|control| {
 				if control.muted == muted
 					&& control.deafened == deafened
 					&& control.user_volumes == user_volumes
 					&& control.stream_volume == stream_volume
 					&& control.activity_threshold_db == activity_threshold_db
+					&& control.microphone == microphone
+					&& control.channel_bitrate == channel_bitrate
 				{
 					false
 				} else {
@@ -1247,6 +1293,8 @@ impl Voice {
 					control.user_volumes = user_volumes;
 					control.stream_volume = stream_volume;
 					control.activity_threshold_db = activity_threshold_db;
+					control.microphone = microphone;
+					control.channel_bitrate = channel_bitrate;
 					true
 				}
 			});
@@ -1470,6 +1518,32 @@ impl Voice {
 					})
 					.map(Id),
 			);
+		}
+		// Holding push-to-talk lights the local ring even in silence, matching the observed
+		// official-client behavior. This is presentation only: the outgoing op-5 Microphone
+		// speaking flag (documented as "normal transmission of voice audio") is already sent
+		// by the transport while a transmission is open and is not touched here. Voice
+		// Activity keeps the audio-energy detection above; the release delay already lives in
+		// voice_ptt_active, so the ring follows the effective transmission.
+		if failure.is_none()
+			&& let Some(call) = &state.voice.active
+			&& ptt_lights_local_ring(
+				state,
+				call,
+				ui,
+				// Ready audio for the live call; a device change keeps the call Connected
+				// while replacement streams open, so the ring stays off until capture
+				// resumes. Only the offline demo (no transport) is exempt. poll already
+				// retires a Live that does not match this call before reaching here.
+				match &self.live {
+					Some(live) => live.audio.is_ready(),
+					None => state.demo,
+				},
+			)
+			&& let Some(own) = state.user.as_ref()
+			&& !ui.voice_speaking.contains(&own.id)
+		{
+			ui.voice_speaking.push(own.id);
 		}
 		// Discord removed this account mid-rejoin; never wait for or retry a replacement.
 		if failure == Some(discord_voice::DISCONNECTED_BY_DISCORD) && self.rejoin.is_some() {
@@ -1988,6 +2062,9 @@ impl Voice {
 			deafened: false,
 			user_volumes: ui.voice_user_volumes(),
 			stream_volume: ui.voice_stream_volume(),
+			microphone: ui.voice_microphone_quality,
+			// Set from the call's channel on the next control update, before media flows.
+			channel_bitrate: None,
 		});
 		let remote_video: Arc<std::sync::Mutex<RemotePictures>> =
 			Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2200,11 +2277,21 @@ pub fn debug_mic_preview_check() {
 		view.voice_processing.effective().suppression,
 		model::voice_settings::NoiseSuppression::RnNoise
 	);
+	// Preferences from before the setting follow the channel bitrate.
+	assert_eq!(
+		view.voice_microphone_quality,
+		model::voice_settings::MicrophoneQuality::Channel
+	);
 	view.voice_processing.custom.sensitivity_db = Some(-63);
+	view.voice_microphone_quality = model::voice_settings::MicrophoneQuality::Maximum;
 	preferences.observe(&view);
 	let saved = serde_json::to_string(&preferences.current).unwrap();
 	let restored: local_store::AppPreferences = serde_json::from_str(&saved).unwrap();
 	assert_eq!(restored.voice_processing, Some(view.voice_processing));
+	assert_eq!(
+		restored.voice_microphone_quality,
+		model::voice_settings::MicrophoneQuality::Maximum
+	);
 	assert!(restored.is_valid());
 	let mut voice = Voice::default();
 	view.voice_preview_requested = true;

@@ -7,6 +7,7 @@ fn manifest(action: &str, surface: Surface) -> Manifest {
 	match surface {
 		Surface::Message => capabilities.push(Capability::SelectedMessage),
 		Surface::Composer => capabilities.push(Capability::Composer),
+		Surface::Draft => capabilities.extend([Capability::Composer, Capability::ComposerStatus]),
 		Surface::Panel => capabilities.push(Capability::Appearance),
 		Surface::Activation => {
 			capabilities.extend([Capability::DeletedMessages, Capability::ImageSharing])
@@ -32,6 +33,12 @@ fn manifest(action: &str, surface: Surface) -> Manifest {
 			id: action.into(),
 			label: action.into(),
 			surface,
+			icon: None,
+			placement: None,
+			menu: None,
+			toggle: false,
+			icon_on: None,
+			needs_draft: false,
 		}],
 	};
 	manifest.validate().unwrap();
@@ -313,6 +320,19 @@ fn interface_tweaks_are_granted_activation_or_panel_output_and_unique() {
 			sdk::InterfaceTweak::LargeStreamPreview,
 			sdk::InterfaceTweak::DoubleClickReplyEdit,
 			sdk::InterfaceTweak::SingleOpenFolder,
+			sdk::InterfaceTweak::ForumListView,
+			sdk::InterfaceTweak::ForumGalleryView,
+			sdk::InterfaceTweak::ForumSortByActivity,
+			sdk::InterfaceTweak::ForumSortByCreation,
+			sdk::InterfaceTweak::SilentTyping,
+			sdk::InterfaceTweak::TypingRoleColors,
+			sdk::InterfaceTweak::UserMentionRoleColors,
+			sdk::InterfaceTweak::GifFavoritesFirst,
+			sdk::InterfaceTweak::DirectUploadButton,
+			sdk::InterfaceTweak::CleanOutgoingLinks,
+			sdk::InterfaceTweak::AnonymousUploadNames,
+			sdk::InterfaceTweak::CopyEmojiMarkup,
+			sdk::InterfaceTweak::ReverseImageSearch,
 		]),
 		..Default::default()
 	};
@@ -606,6 +626,12 @@ fn interface_ui_is_granted_activation_panel_or_event_output_and_validated() {
 		id: sdk::INTERFACE_CLICK_ACTION.into(),
 		label: "Interface row".into(),
 		surface: Surface::Panel,
+		icon: None,
+		placement: None,
+		menu: None,
+		toggle: false,
+		icon_on: None,
+		needs_draft: false,
 	});
 	assert_eq!(
 		sdk::INTERFACE_CLICK_ACTION,
