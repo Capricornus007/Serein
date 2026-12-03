@@ -922,6 +922,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let name_colors = args.iter().any(|arg| arg == "--name-colors");
 	// --voice-roles shows the offline voice fixture with colored roles on its participants.
 	let voice_roles = args.iter().any(|arg| arg == "--voice-roles");
+	// --voice-ptt shows the same fixture holding push-to-talk, so the local speaking ring
+	// the desktop poll derives renders offline. Synthetic state; no transport or device.
+	let voice_ptt = args.iter().any(|arg| arg == "--voice-ptt");
 	// `--click=X,Y` presses the primary button there; `--manage-roles` makes you the owner.
 	let click = value("--click=")
 		.map(|at| {
