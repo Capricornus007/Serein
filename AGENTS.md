@@ -52,6 +52,25 @@ For application work outside `!fast`, use the pinned toolchain and lockfile, run
 for runtime changes. Use synthetic fixtures. Instructions-only changes need skill validation and
 diff review, not application builds. Re-run only checks invalidated by a fix.
 
+### Local checks do not cover the production build
+
+`cargo clippy --all-targets` (and any `--tests`/`--examples` variant) enables the dev fixtures:
+`test-support` is a `[dev-dependencies]` entry and every example is `required-features = ["demo"]`.
+That hides exactly the breakage a production build exposes — a half-merged caller whose definition
+was never brought over, or a missing dependency declaration the fixtures happen not to need. CI's
+`native-client` step `cargo check --locked -p serein --bin serein --no-default-features` is the only
+guard for it; "all crates clippy-clean" does not imply the production build compiles.
+
+Where the host cannot build GTK (no `libgtk-4-dev`, no `libclang-dev`), approximate it by auditing
+every file in the crate against the intended source of truth and confirming the production feature
+graph, rather than trusting the local clippy sweep:
+- diff the crate's files against upstream (or the pre-merge fork) and resolve each divergence on
+  purpose — a file that matches neither side is a half merge;
+- check the declaration side of every symbol the callers use: enum variants, constants and struct
+  fields are the usual casualties;
+- confirm `cargo tree -p <bin> --no-default-features` keeps dev-only crates out, and that
+  `#[cfg(feature = "demo")]` guards every dev-fixture call site.
+
 ## Tests
 
 Write few, high-signal tests. A test must plausibly catch a regression that the compiler, Clippy or
