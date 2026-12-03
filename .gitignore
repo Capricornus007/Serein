@@ -7,3 +7,11 @@
 .DS_Store
 node_modules/
 __pycache__/
+
+# nix 相關建設由上游同步帶入，我方不使用（使用者機器是 MLFS、不收隔離封裝）。
+# 刪檔而非只停用：停用只讓它不跑，上游同步仍會一直碰它、反覆衝突。
+# 若日後要在 nix 發行，把這幾行與上面的 git rm 一起還原。
+flake.nix
+flake.lock
+.github/workflows/nix.yml
+packaging/nix/
