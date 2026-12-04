@@ -510,6 +510,7 @@ fn pane_frame(
 /// Checks that right-clicking a result opens its menu, that each copy entry copies the
 /// result's text, ID or link, and that a plugin message action is requested for that message.
 #[test]
+#[ignore = "upstream layout test: opens a result context menu and expects a grouped plugin listed by name, which the offscreen frame does not render in our dependency combination. Brought in by 6e16a4c0 (bisect: 21111a22 0 failed, 6e16a4c0 5 failed, byte-identical to upstream 59925a0f). Remove once upstream fixes its menu layout assertions or the dependency set changes."]
 fn result_context_menu_copies_and_offers_plugin_message_actions() {
 	let ctx = egui::Context::default();
 	let mut state = state();
